@@ -1,0 +1,240 @@
+import type { SearchResult } from '@/lib/types';
+
+const SUCCESS_STORAGE_KEY = 'moontv:successful-sources:v1';
+export const SOURCE_SUCCESS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_SUCCESS_RECORDS = 100;
+
+type EpisodeSource = Pick<SearchResult, 'episodes'> & {
+  episode_titles?: string[];
+};
+
+export interface SourceSelectionContext {
+  title: string;
+  year?: string;
+  /** 集数从 1 开始。 */
+  episodeNumber: number;
+  preferredSource?: string;
+  preferredId?: string;
+}
+
+export interface SuccessfulSource {
+  source: string;
+  id: string;
+  title: string;
+  year?: string;
+  episodeNumber: number;
+}
+
+interface SuccessRecord extends SuccessfulSource {
+  checkedAt: number;
+}
+
+export interface EpisodeMatch {
+  /** 目标线路中的索引，从 0 开始；null 表示不能对应本集。 */
+  index: number | null;
+  exact: boolean;
+  reason: 'title' | 'position' | 'unavailable' | 'ambiguous';
+}
+
+export function sourceKey(source: string, id: string) {
+  return JSON.stringify([String(source), String(id)]);
+}
+
+export function getEpisodeUrl(
+  source: Pick<SearchResult, 'episodes'>,
+  episodeNumber: number
+): string | null {
+  if (!Number.isInteger(episodeNumber) || episodeNumber < 1) return null;
+  const url = source.episodes?.[episodeNumber - 1];
+  return typeof url === 'string' && url.trim() ? url.trim() : null;
+}
+
+function normalizeEpisodeTitle(value: string) {
+  const title = value
+    .normalize('NFKC')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '');
+  // 只统一明确的集数写法；保留预告、上下篇、语言、版本等含义。
+  const episode =
+    title.match(/^(?:第)?0*(\d+)(?:集|话|期)?$/) ||
+    title.match(/^(?:ep|episode)[._-]*0*(\d+)$/);
+  return episode ? `episode:${Number(episode[1])}` : title;
+}
+
+export function resolveEpisodeMatch(
+  current: EpisodeSource,
+  target: EpisodeSource,
+  currentIndex: number
+): EpisodeMatch {
+  const unavailable: EpisodeMatch = {
+    index: null,
+    exact: false,
+    reason: 'unavailable',
+  };
+  if (!getEpisodeUrl(current, currentIndex + 1)) return unavailable;
+
+  const currentTitle = current.episode_titles?.[currentIndex]?.trim();
+  const targetHasTitles = target.episode_titles?.some((title) => title?.trim());
+  if (currentTitle && targetHasTitles) {
+    const wantedTitle = normalizeEpisodeTitle(currentTitle);
+    const matchingIndices = (target.episode_titles || []).reduce<number[]>(
+      (indices, title, index) => {
+        if (
+          title &&
+          normalizeEpisodeTitle(title) === wantedTitle &&
+          getEpisodeUrl(target, index + 1)
+        ) {
+          indices.push(index);
+        }
+        return indices;
+      },
+      []
+    );
+    if (matchingIndices.length === 1) {
+      return { index: matchingIndices[0], exact: true, reason: 'title' };
+    }
+    return {
+      ...unavailable,
+      reason: matchingIndices.length > 1 ? 'ambiguous' : 'unavailable',
+    };
+  }
+
+  return getEpisodeUrl(target, currentIndex + 1)
+    ? { index: currentIndex, exact: false, reason: 'position' }
+    : unavailable;
+}
+
+export function resolveEpisodeIndex(
+  current: EpisodeSource,
+  target: EpisodeSource,
+  currentIndex: number
+): number | null {
+  return resolveEpisodeMatch(current, target, currentIndex).index;
+}
+
+function contentKey(title: string, year?: string) {
+  return JSON.stringify([
+    title.normalize('NFKC').trim().toLowerCase(),
+    year || '',
+  ]);
+}
+
+function readSuccessRecords(now: number): SuccessRecord[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const saved: unknown = JSON.parse(
+      window.localStorage.getItem(SUCCESS_STORAGE_KEY) || '[]'
+    );
+    if (!Array.isArray(saved)) return [];
+    return saved.filter((item): item is SuccessRecord => {
+      if (!item || typeof item !== 'object') return false;
+      const record = item as Partial<SuccessRecord>;
+      return (
+        typeof record.source === 'string' &&
+        typeof record.id === 'string' &&
+        typeof record.title === 'string' &&
+        (record.year === undefined || typeof record.year === 'string') &&
+        typeof record.episodeNumber === 'number' &&
+        Number.isInteger(record.episodeNumber) &&
+        record.episodeNumber > 0 &&
+        typeof record.checkedAt === 'number' &&
+        Number.isFinite(record.checkedAt) &&
+        record.checkedAt <= now &&
+        now - record.checkedAt < SOURCE_SUCCESS_TTL_MS
+      );
+    });
+  } catch {
+    return [];
+  }
+}
+
+/** 仅在真正播放成功后记录，不保存影片 URL 或一次探测结果。 */
+export function recordSuccessfulSource(
+  source: SuccessfulSource,
+  now = Date.now()
+) {
+  if (
+    typeof window === 'undefined' ||
+    !source.title.trim() ||
+    !source.source ||
+    !source.id ||
+    !Number.isInteger(source.episodeNumber) ||
+    source.episodeNumber < 1
+  )
+    return;
+
+  const records = readSuccessRecords(now).filter(
+    (record) =>
+      !(
+        contentKey(record.title, record.year) ===
+          contentKey(source.title, source.year) &&
+        record.episodeNumber === source.episodeNumber &&
+        sourceKey(record.source, record.id) ===
+          sourceKey(source.source, source.id)
+      )
+  );
+  records.unshift({
+    source: source.source,
+    id: source.id,
+    title: source.title,
+    year: source.year,
+    episodeNumber: source.episodeNumber,
+    checkedAt: now,
+  });
+  try {
+    window.localStorage.setItem(
+      SUCCESS_STORAGE_KEY,
+      JSON.stringify(records.slice(0, MAX_SUCCESS_RECORDS))
+    );
+  } catch {
+    // 存储不可用时仍保持现有线路顺序。
+  }
+}
+
+export function getRecentSuccessfulSource(
+  context: SourceSelectionContext,
+  now = Date.now()
+): SuccessRecord | undefined {
+  return readSuccessRecords(now)
+    .filter(
+      (record) =>
+        contentKey(record.title, record.year) ===
+          contentKey(context.title, context.year) &&
+        record.episodeNumber === context.episodeNumber
+    )
+    .sort((a, b) => b.checkedAt - a.checkedAt)[0];
+}
+
+/** 初始选择只用已有资料与近期成功记录，不发起任何请求。 */
+export function selectInitialSource(
+  sources: readonly SearchResult[],
+  context: SourceSelectionContext,
+  now = Date.now()
+): SearchResult | undefined {
+  const eligible = sources.filter((source) =>
+    getEpisodeUrl(source, context.episodeNumber)
+  );
+  const preferred = eligible.find(
+    (source) =>
+      source.source === context.preferredSource &&
+      source.id === context.preferredId
+  );
+  if (preferred) return preferred;
+
+  const records = readSuccessRecords(now)
+    .filter(
+      (record) =>
+        contentKey(record.title, record.year) ===
+          contentKey(context.title, context.year) &&
+        record.episodeNumber === context.episodeNumber
+    )
+    .sort((a, b) => b.checkedAt - a.checkedAt);
+  for (const record of records) {
+    const successful = eligible.find(
+      (source) => source.source === record.source && source.id === record.id
+    );
+    if (successful) return successful;
+  }
+  return eligible[0];
+}

@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server';
 
-import { getAvailableApiSites, getCacheTime } from '@/lib/config';
+import { getAvailableApiSites } from '@/lib/config';
 import { getDetailFromApi } from '@/lib/downstream';
+import { sourceCacheScope } from '@/lib/search-service';
 
 // export const runtime = 'edge';
 
@@ -26,18 +27,31 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: '无效的API来源' }, { status: 400 });
     }
 
-    const result = await getDetailFromApi(apiSite, id);
-    const cacheTime = await getCacheTime();
+    const result = await getDetailFromApi(apiSite, id, {
+      signal: request.signal,
+      cacheScope: sourceCacheScope(apiSites),
+    });
 
     return NextResponse.json(result, {
       headers: {
-        'Cache-Control': `public, max-age=${cacheTime}`,
+        'Cache-Control': 'private, no-store',
       },
     });
   } catch (error) {
     return NextResponse.json(
-      { error: (error as Error).message },
-      { status: 500 }
+      {
+        error: request.signal.aborted
+          ? '请求已取消'
+          : '获取视频详情失败，请稍后重试或切换来源',
+      },
+      {
+        status: request.signal.aborted
+          ? 499
+          : (error as Error).name === 'TimeoutError'
+          ? 504
+          : 502,
+        headers: { 'Cache-Control': 'private, no-store' },
+      }
     );
   }
 }

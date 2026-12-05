@@ -1,0 +1,1283 @@
+'use client';
+
+import type Artplayer from 'artplayer';
+import { Heart } from 'lucide-react';
+import Image from 'next/image';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+
+import {
+  deleteFavorite,
+  generateStorageKey,
+  getAllPlayRecords,
+  isFavorited,
+  saveFavorite,
+  savePlayRecord,
+  subscribeToDataUpdates,
+} from '@/lib/db.client';
+import { usePlaybackPreferences } from '@/lib/player/preferences';
+import {
+  recordSuccessfulSource,
+  resolveEpisodeMatch,
+  selectInitialSource,
+  sourceKey,
+} from '@/lib/player/source-selection';
+import { mergeSearchResults, streamSearch } from '@/lib/search-stream';
+import type { SearchResult } from '@/lib/types';
+import { processImageUrl } from '@/lib/utils';
+import { usePlaybackSession } from '@/hooks/usePlaybackSession';
+
+import type { SourceHealth } from '@/components/EpisodeSelector';
+import EpisodeSelector from '@/components/EpisodeSelector';
+import PageLayout from '@/components/PageLayout';
+import PlaybackStatus from '@/components/player/PlaybackStatus';
+import SourceDialog from '@/components/player/SourceDialog';
+
+type Target = {
+  detail: SearchResult;
+  episode: number;
+  time: number;
+  paused: boolean;
+  rate: number;
+  volume: number;
+  muted: boolean;
+  duration?: number;
+  reason?: 'initial' | 'episode' | 'source-switch' | 'retry' | 'return';
+  quality?: { height: number; bitrate: number };
+  generation: number;
+};
+
+const normalize = (value: string) => value.replace(/\s+/g, '').toLowerCase();
+
+async function fetchDetail(
+  source: string,
+  id: string,
+  signal: AbortSignal
+): Promise<SearchResult> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal.addEventListener('abort', abort, { once: true });
+  if (signal.aborted) controller.abort();
+  const timeout = setTimeout(abort, 10000);
+  try {
+    const query = new URLSearchParams({ source, id });
+    const response = await fetch(`/api/detail?${query}`, {
+      signal: controller.signal,
+      cache: 'no-store',
+    });
+    if (!response.ok)
+      throw new Error(
+        response.status === 401
+          ? '登录已失效，请重新登录'
+          : '当前线路详情暂时不可用'
+      );
+    const detail = (await response.json()) as SearchResult;
+    if (!detail?.episodes?.length) throw new Error('当前线路没有可播放的集数');
+    return detail;
+  } finally {
+    clearTimeout(timeout);
+    signal.removeEventListener('abort', abort);
+  }
+}
+
+export default function PlaybackPageClient() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const initial = useRef({
+    source: searchParams.get('source') || '',
+    id: searchParams.get('id') || '',
+    title: searchParams.get('title') || '',
+    year: searchParams.get('year') || '',
+    query: searchParams.get('stitle') || '',
+    type: searchParams.get('stype') || '',
+    episode: Number(searchParams.get('episode')) || 0,
+  }).current;
+  const { preferences, setPreferences } = usePlaybackPreferences();
+  const playback = usePlaybackSession({ preference: preferences.mode });
+  const [target, setTarget] = useState<Target | null>(null);
+  const targetRef = useRef<Target | null>(null);
+  const pendingInitialRef = useRef<Target | null>(null);
+  const [pendingInitial, setPendingInitial] = useState<Target | null>(null);
+  const committedRef = useRef<Target | null>(null);
+  const generationRef = useRef(0);
+  const previousRef = useRef<Target | null>(null);
+  const lastCheckpointRef = useRef<Target | null>(null);
+  const historyWritesRef = useRef<Promise<void>>(Promise.resolve());
+  const [canReturn, setCanReturn] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [sources, setSources] = useState<SearchResult[]>([]);
+  const [sourceLoading, setSourceLoading] = useState(false);
+  const [sourceError, setSourceError] = useState<string | null>(null);
+  const [initialError, setInitialError] = useState<string | null>(null);
+  const [resolving, setResolving] = useState(true);
+  const [preparingTarget, setPreparingTarget] = useState(false);
+  const preparationRef = useRef<AbortController | null>(null);
+  const preparationVersion = useRef(0);
+  const [revision, setRevision] = useState(0);
+  const [collapsed, setCollapsed] = useState(false);
+  const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
+  const [sourceSignal, setSourceSignal] = useState(0);
+  const [favorited, setFavorited] = useState(false);
+  const [favoriteBusy, setFavoriteBusy] = useState(false);
+  const [longPressSpeed, setLongPressSpeed] = useState(2);
+  const [longPressing, setLongPressing] = useState(false);
+  const speedRef = useRef(2);
+  const touchRef = useRef<{
+    x: number;
+    y: number;
+    timer?: ReturnType<typeof setTimeout>;
+    rate?: number;
+    generation: number;
+  } | null>(null);
+  const artRef = useRef<Artplayer | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [overlayRoot, setOverlayRoot] = useState<HTMLElement | null>(null);
+  const lastSaveRef = useRef(0);
+  const nextEpisodeRef = useRef<() => void>(() => undefined);
+  const sessionRef = useRef(playback);
+  const qualityMenuRef = useRef(false);
+  const restoredQualityRef = useRef(0);
+  const attachedGenerationRef = useRef(0);
+  sessionRef.current = playback;
+  const detail = target?.detail || pendingInitial?.detail;
+  const episode = target?.episode ?? pendingInitial?.episode ?? 0;
+  const title = detail?.title || initial.title;
+
+  const persist = useCallback(
+    async (checkpoint: Target) => {
+      const duration = checkpoint.duration || artRef.current?.duration || 0;
+      if (checkpoint.time < 1 || !Number.isFinite(duration) || duration <= 0)
+        return;
+      const data = checkpoint.detail;
+      try {
+        const record = {
+          title: data.title,
+          source_name: data.source_name,
+          year: data.year,
+          cover: data.poster,
+          index: checkpoint.episode + 1,
+          total_episodes: data.episodes.length,
+          play_time: Math.floor(checkpoint.time),
+          total_time: Math.floor(duration),
+          save_time: Date.now(),
+          search_title: initial.query,
+        };
+        historyWritesRef.current = historyWritesRef.current
+          .catch(() => undefined)
+          .then(() => savePlayRecord(data.source, data.id, record));
+        await historyWritesRef.current;
+      } catch {
+        // A history write must never interrupt playback or a source switch.
+      }
+    },
+    [initial.query]
+  );
+
+  const checkpoint = useCallback((): Target | null => {
+    const current = targetRef.current;
+    const art = artRef.current;
+    if (
+      !current ||
+      !art ||
+      committedRef.current?.generation !== current.generation
+    )
+      return null;
+    const session = sessionRef.current;
+    const intent = session.getPlaybackIntent();
+    const lostMetadata =
+      art.video.readyState === 0 &&
+      ['loading', 'recovering', 'failed'].includes(session.status);
+    const fallback =
+      lastCheckpointRef.current?.generation === current.generation
+        ? lastCheckpointRef.current
+        : current;
+    const saved = {
+      ...current,
+      time: lostMetadata ? fallback.time : art.currentTime || 0,
+      paused: intent?.paused ?? art.video.paused,
+      rate: intent?.playbackRate ?? art.video.playbackRate,
+      volume: art.volume,
+      muted: art.muted,
+      duration: lostMetadata ? fallback.duration || 0 : art.duration,
+      quality:
+        session.selectedQuality >= 0
+          ? session.levels.find(
+              (level) => level.index === session.selectedQuality
+            )
+          : undefined,
+    };
+    if (saved.time > 0 && Number.isFinite(saved.duration) && saved.duration > 0)
+      lastCheckpointRef.current = saved;
+    return saved;
+  }, []);
+
+  const saveProgress = useCallback(() => {
+    const saved = checkpoint();
+    if (saved) {
+      lastSaveRef.current = Date.now();
+      void persist(saved);
+    }
+  }, [checkpoint, persist]);
+
+  const abortPreparation = useCallback(() => {
+    preparationRef.current?.abort();
+    preparationRef.current = null;
+    return ++preparationVersion.current;
+  }, []);
+
+  const activate = useCallback(
+    (next: Omit<Target, 'generation'>) => {
+      abortPreparation();
+      setPreparingTarget(false);
+      const updated = { ...next, generation: ++generationRef.current };
+      targetRef.current = updated;
+      pendingInitialRef.current = null;
+      setPendingInitial(null);
+      setTarget(updated);
+      setInitialError(null);
+      setResolving(false);
+    },
+    [abortPreparation]
+  );
+
+  const prepare = useCallback(
+    async (
+      candidate: Target,
+      preservePosition: boolean,
+      rememberPrevious: boolean
+    ) => {
+      const version = abortPreparation();
+      const controller = new AbortController();
+      preparationRef.current = controller;
+      const uncommitted = targetRef.current;
+      if (
+        uncommitted &&
+        committedRef.current?.generation !== uncommitted.generation
+      ) {
+        // A superseded candidate must neither keep playing nor commit late readiness.
+        targetRef.current = null;
+        ++generationRef.current;
+        pendingInitialRef.current = uncommitted;
+        setPendingInitial(uncommitted);
+        setTarget(null);
+        sessionRef.current.destroy();
+      }
+      const fromGeneration = targetRef.current?.generation;
+      setPreparingTarget(true);
+      setResolving(false);
+      setInitialError(null);
+      try {
+        // Refresh at the moment of use: signed URLs in a long-lived page can expire.
+        const fresh = await fetchDetail(
+          candidate.detail.source,
+          candidate.detail.id,
+          controller.signal
+        );
+        if (controller.signal.aborted || version !== preparationVersion.current)
+          return;
+        const match = candidate.detail.episodes[candidate.episode]
+          ? resolveEpisodeMatch(candidate.detail, fresh, candidate.episode)
+          : {
+              index: fresh.episodes[candidate.episode]
+                ? candidate.episode
+                : null,
+            };
+        if (match.index === null)
+          throw new Error(
+            '这条线路已没有可确认的当前集，请选择其他集数或线路。'
+          );
+        const latest =
+          targetRef.current?.generation === fromGeneration
+            ? checkpoint()
+            : null;
+        if (latest) void persist(latest);
+        if (rememberPrevious && latest) previousRef.current = latest;
+        if (rememberPrevious) setCanReturn(Boolean(previousRef.current));
+        const restore = preservePosition
+          ? latest || previousRef.current || candidate
+          : candidate;
+        setSources((previous) => mergeSearchResults(previous, [fresh]));
+        activate({
+          ...candidate,
+          ...restore,
+          detail: fresh,
+          episode: match.index,
+          time: preservePosition ? restore.time : candidate.time,
+          quality: rememberPrevious ? undefined : candidate.quality,
+          reason: candidate.reason,
+        });
+      } catch (error) {
+        if (
+          !controller.signal.aborted &&
+          version === preparationVersion.current
+        ) {
+          const message =
+            error instanceof Error ? error.message : '重新获取播放地址失败';
+          setNotice(message);
+          if (!targetRef.current) setInitialError(message);
+        }
+      } finally {
+        if (version === preparationVersion.current) {
+          preparationRef.current = null;
+          setPreparingTarget(false);
+        }
+      }
+    },
+    [activate, checkpoint, persist, abortPreparation]
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const initialSelectionVersion = preparationVersion.current;
+    let active = true;
+    let selected = false;
+    let historyTimer: ReturnType<typeof setTimeout>;
+    setResolving(true);
+    setInitialError(null);
+    setSourceError(null);
+    setSources([]);
+    const history = Promise.race([
+      getAllPlayRecords().catch(
+        (): Record<string, import('@/lib/types').PlayRecord> => ({})
+      ),
+      new Promise<Record<string, import('@/lib/types').PlayRecord>>(
+        (resolve) => {
+          historyTimer = setTimeout(() => resolve({}), 1500);
+        }
+      ),
+    ]).finally(() => clearTimeout(historyTimer));
+
+    const choose = async (data: SearchResult) => {
+      if (
+        selected ||
+        !active ||
+        !data.episodes?.length ||
+        preparationVersion.current !== initialSelectionVersion
+      )
+        return;
+      selected = true;
+      const records = await history;
+      if (!active || preparationVersion.current !== initialSelectionVersion)
+        return;
+      const record = records[generateStorageKey(data.source, data.id)];
+      const wanted =
+        initial.episode > 0 ? initial.episode - 1 : (record?.index || 1) - 1;
+      const candidate = {
+        detail: data,
+        episode: wanted,
+        time: initial.episode ? 0 : record?.play_time || 0,
+        paused: false,
+        rate: 1,
+        volume: 0.7,
+        muted: false,
+        reason: 'initial' as const,
+      };
+      if (
+        !Number.isInteger(wanted) ||
+        wanted < 0 ||
+        wanted >= data.episodes.length
+      ) {
+        pendingInitialRef.current = { ...candidate, generation: 0 };
+        setPendingInitial(pendingInitialRef.current);
+        setInitialError(
+          `当前线路没有记录中的第 ${
+            wanted + 1
+          } 集，请选择其他集数或线路。进度尚未更改。`
+        );
+        setResolving(false);
+        return;
+      }
+      activate(candidate);
+    };
+
+    const discover = async (query: string) => {
+      if (!query.trim()) return;
+      setSourceLoading(true);
+      try {
+        const result = await streamSearch(query, controller.signal, (batch) => {
+          if (!active) return;
+          const wantedTitle =
+            initial.title || targetRef.current?.detail.title || query;
+          const matches = batch.filter(
+            (item) =>
+              item.episodes?.length &&
+              normalize(item.title) === normalize(wantedTitle) &&
+              (!initial.year || item.year === initial.year) &&
+              (!initial.type ||
+                (initial.type === 'tv'
+                  ? item.episodes.length > 1
+                  : item.episodes.length === 1))
+          );
+          setSources((previous) => mergeSearchResults(previous, matches));
+          if (!selected) {
+            const candidate = selectInitialSource(matches, {
+              title: wantedTitle,
+              year: initial.year,
+              episodeNumber: initial.episode || 1,
+            });
+            if (candidate) void choose(candidate);
+          }
+        });
+        if (active && result.partial)
+          setSourceError('部分线路暂未返回，已显示收到的可用线路。');
+      } catch (error) {
+        if (active && !controller.signal.aborted)
+          setSourceError(
+            error instanceof Error ? error.message : '其他线路暂时未返回'
+          );
+      } finally {
+        if (active) setSourceLoading(false);
+      }
+    };
+
+    void (async () => {
+      try {
+        if (initial.source && initial.id) {
+          try {
+            const data = await fetchDetail(
+              initial.source,
+              initial.id,
+              controller.signal
+            );
+            if (!active) return;
+            setSources((previous) => mergeSearchResults(previous, [data]));
+            await choose(data);
+          } catch (error) {
+            if (controller.signal.aborted) return;
+            if (!initial.title && !initial.query) throw error;
+          }
+        }
+        await discover(
+          initial.query ||
+            initial.title ||
+            targetRef.current?.detail.title ||
+            ''
+        );
+        if (
+          !selected &&
+          active &&
+          preparationVersion.current === initialSelectionVersion
+        )
+          throw new Error('没有找到可播放的匹配结果，请返回搜索选择其他内容');
+      } catch (error) {
+        if (
+          active &&
+          !controller.signal.aborted &&
+          preparationVersion.current === initialSelectionVersion
+        ) {
+          setInitialError(
+            error instanceof Error ? error.message : '获取播放地址失败'
+          );
+          setResolving(false);
+        }
+      }
+    })();
+    return () => {
+      active = false;
+      controller.abort();
+      clearTimeout(historyTimer);
+    };
+  }, [activate, initial, revision]);
+
+  const changeEpisode = useCallback(
+    (index: number) => {
+      const current = targetRef.current || pendingInitialRef.current;
+      if (
+        !current ||
+        index < 0 ||
+        index >= current.detail.episodes.length ||
+        (index === current.episode && Boolean(targetRef.current))
+      )
+        return;
+      const saved = checkpoint();
+      previousRef.current = null;
+      setCanReturn(false);
+      setNotice('');
+      void prepare(
+        {
+          ...(saved || current),
+          episode: index,
+          time: 0,
+          paused: false,
+          reason: 'episode',
+        },
+        false,
+        false
+      );
+    },
+    [prepare, checkpoint]
+  );
+  nextEpisodeRef.current = () =>
+    changeEpisode((targetRef.current?.episode || 0) + 1);
+
+  const changeSource = useCallback(
+    (source: string, id: string) => {
+      const next = sources.find(
+        (item) => item.source === source && item.id === id
+      );
+      if (!next) return;
+      const current = targetRef.current ||
+        pendingInitialRef.current || {
+          detail: next,
+          episode: Math.max(0, initial.episode - 1),
+          time: 0,
+          paused: false,
+          rate: 1,
+          volume: 0.7,
+          muted: false,
+          generation: 0,
+        };
+      const match = current.detail.episodes[current.episode]
+        ? resolveEpisodeMatch(current.detail, next, current.episode)
+        : {
+            index: next.episodes[current.episode] ? current.episode : null,
+            exact: false,
+          };
+      if (match.index === null) {
+        setNotice('这条线路没有可确认的当前集，请选择其他线路或先选择集数。');
+        return;
+      }
+      const saved = checkpoint();
+      const restore = saved || previousRef.current || current;
+      setNotice(
+        `正在尝试${next.source_name}，将保留当前进度。不同线路版本可能有偏差${
+          match.exact ? '。' : '，请核对集序。'
+        }`
+      );
+      setSourceDialogOpen(false);
+      void prepare(
+        {
+          ...restore,
+          detail: next,
+          episode: match.index,
+          reason: 'source-switch',
+        },
+        true,
+        true
+      );
+    },
+    [prepare, checkpoint, sources, initial.episode]
+  );
+
+  const returnToPrevious = useCallback(() => {
+    if (!previousRef.current) return;
+    const saved = previousRef.current;
+    previousRef.current = null;
+    setCanReturn(false);
+    setNotice('正在返回原线路，进度已保留。');
+    void prepare({ ...saved, reason: 'return' }, false, false);
+  }, [prepare]);
+
+  useEffect(() => {
+    if (!target || !containerRef.current) return;
+    let active = true;
+    let detach: (() => void) | undefined;
+    const selected = target;
+    void (async () => {
+      const { default: Art } = await import('artplayer');
+      if (
+        !active ||
+        targetRef.current?.generation !== selected.generation ||
+        !containerRef.current
+      )
+        return;
+      let art = artRef.current;
+      if (!art) {
+        Art.PLAYBACK_RATE = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
+        Art.RECONNECT_TIME_MAX = 0; // The session owns recovery; no second retry loop.
+        Art.USE_RAF = true;
+        art = new Art({
+          container: containerRef.current,
+          url: selected.detail.episodes[selected.episode],
+          type: 'm3u8',
+          customType: { m3u8: () => undefined }, // The session is the sole media loader.
+          poster: selected.detail.poster,
+          volume: selected.volume,
+          autoplay: false,
+          isLive: false,
+          pip: true,
+          autoSize: false,
+          autoMini: true,
+          setting: true,
+          loop: false,
+          flip: true,
+          playbackRate: true,
+          fullscreen: true,
+          fullscreenWeb: true,
+          mutex: true,
+          playsInline: true,
+          autoPlayback: false,
+          airplay: true,
+          theme: '#22c55e',
+          lang: 'zh-cn',
+          hotkey: false,
+          fastForward: false,
+          autoOrientation: true,
+          lock: true,
+          controls: [
+            {
+              name: 'next-episode',
+              position: 'left',
+              index: 13,
+              html: '下一集',
+              tooltip: '播放下一集',
+              click: () => nextEpisodeRef.current(),
+            },
+          ],
+        });
+        // Disable ArtPlayer's delayed error notice/reconnect policy as well.
+        // The session listens directly on the media element and owns recovery.
+        art.off('video:error');
+        artRef.current = art;
+        const overlay = document.createElement('div');
+        overlay.className = 'absolute inset-0 pointer-events-none z-40';
+        art.template.$player.appendChild(overlay);
+        setOverlayRoot(overlay);
+        art.on('video:pause', saveProgress);
+        art.on('video:ended', () => nextEpisodeRef.current());
+        art.on('video:timeupdate', () => {
+          checkpoint();
+          if (Date.now() - lastSaveRef.current >= 10000) saveProgress();
+        });
+      }
+      art.title = `${selected.detail.title} · 第 ${selected.episode + 1} 集`;
+      art.poster = selected.detail.poster;
+      art.volume = selected.volume;
+      art.muted = selected.muted;
+      art.video.disableRemotePlayback = false;
+      art.option.url = selected.detail.episodes[selected.episode];
+      attachedGenerationRef.current = selected.generation;
+      detach = sessionRef.current.attach(
+        art.video,
+        selected.detail.episodes[selected.episode],
+        {
+          startTime: selected.time,
+          paused: selected.paused,
+          playbackRate: selected.rate,
+          onReady: () => {
+            if (
+              !active ||
+              targetRef.current?.generation !== selected.generation
+            )
+              return;
+            committedRef.current = selected;
+            if (artRef.current) {
+              artRef.current.loading.show = false;
+              artRef.current.mask.show =
+                sessionRef.current.getPlaybackIntent()?.paused ??
+                selected.paused;
+            }
+            if (selected.reason === 'source-switch')
+              setNotice(
+                `已切换到${selected.detail.source_name}，已尝试从原位置继续。不同版本可能有偏差。`
+              );
+            else if (selected.reason === 'return') setNotice('已返回原线路。');
+            else if (selected.reason === 'retry')
+              setNotice('已重新获取地址并恢复播放。');
+            recordSuccessfulSource({
+              source: selected.detail.source,
+              id: selected.detail.id,
+              title: selected.detail.title,
+              year: selected.detail.year,
+              episodeNumber: selected.episode + 1,
+            });
+            const url = new URL(window.location.href);
+            url.searchParams.set('source', selected.detail.source);
+            url.searchParams.set('id', selected.detail.id);
+            url.searchParams.set('title', selected.detail.title);
+            url.searchParams.set('year', selected.detail.year || '');
+            url.searchParams.delete('prefer');
+            // History remains the resume source; an explicit episode link is respected on entry only.
+            url.searchParams.delete('episode');
+            window.history.replaceState(
+              window.history.state,
+              '',
+              url.toString()
+            );
+            saveProgress();
+          },
+        }
+      );
+    })().catch(() => {
+      if (active) setInitialError('播放器初始化失败，请重试');
+    });
+    return () => {
+      active = false;
+      detach?.();
+      if (attachedGenerationRef.current === selected.generation)
+        attachedGenerationRef.current = 0;
+    };
+  }, [target, saveProgress, checkpoint]);
+
+  useEffect(() => {
+    const art = artRef.current;
+    const { levels, selectedQuality, setQuality } = sessionRef.current;
+    if (!art || !target || attachedGenerationRef.current !== target.generation)
+      return;
+    if (levels.length < 2) {
+      if (qualityMenuRef.current) art.setting.remove('stream-quality');
+      qualityMenuRef.current = false;
+      return;
+    }
+    const setting = {
+      name: 'stream-quality',
+      html: '画质',
+      tooltip:
+        selectedQuality === -1
+          ? '自动'
+          : levels.find((level) => level.index === selectedQuality)?.label ||
+            '自动',
+      selector: [
+        { html: '自动', value: -1, default: selectedQuality === -1 },
+        ...levels.map((level) => ({
+          html: level.label,
+          value: level.index,
+          default: selectedQuality === level.index,
+        })),
+      ],
+      onSelect(item: { value: number; html: string }) {
+        sessionRef.current.setQuality(item.value);
+        return item.html;
+      },
+    };
+    if (qualityMenuRef.current) art.setting.update(setting);
+    else {
+      art.setting.add(setting);
+      qualityMenuRef.current = true;
+    }
+    if (target?.quality && restoredQualityRef.current !== target.generation) {
+      restoredQualityRef.current = target.generation;
+      const matching = levels.find(
+        (level) =>
+          level.height === target.quality?.height &&
+          level.bitrate === target.quality?.bitrate
+      );
+      if (matching) setQuality(matching.index);
+    }
+  }, [playback.levels, playback.selectedQuality, playback.setQuality, target]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden) saveProgress();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', saveProgress);
+    return () => {
+      const latest = checkpoint();
+      const saved =
+        latest && latest.time > 0 ? latest : lastCheckpointRef.current;
+      if (saved) void persist(saved);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', saveProgress);
+      sessionRef.current.destroy();
+      abortPreparation();
+      artRef.current?.destroy();
+      artRef.current = null;
+    };
+  }, [saveProgress, checkpoint, persist, abortPreparation]);
+
+  useEffect(() => {
+    let active = true;
+    if (detail)
+      void isFavorited(detail.source, detail.id)
+        .then((value) => {
+          if (active) setFavorited(value);
+        })
+        .catch(() => undefined);
+    const unsubscribe = subscribeToDataUpdates(
+      'favoritesUpdated',
+      (favorites: Record<string, unknown>) => {
+        if (detail && active)
+          setFavorited(
+            Boolean(favorites[generateStorageKey(detail.source, detail.id)])
+          );
+      }
+    );
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [detail]);
+
+  const toggleFavorite = async () => {
+    if (!detail || favoriteBusy) return;
+    setFavoriteBusy(true);
+    try {
+      if (favorited) await deleteFavorite(detail.source, detail.id);
+      else
+        await saveFavorite(detail.source, detail.id, {
+          title: detail.title,
+          source_name: detail.source_name,
+          year: detail.year,
+          cover: detail.poster,
+          total_episodes: detail.episodes.length,
+          save_time: Date.now(),
+          search_title: initial.query,
+        });
+      setFavorited(!favorited);
+    } catch {
+      setNotice('收藏保存失败，请稍后重试。');
+    } finally {
+      setFavoriteBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    try {
+      const saved = Number(localStorage.getItem('longPressSeekSpeed'));
+      if (saved >= 1.5 && saved <= 5) {
+        speedRef.current = saved;
+        setLongPressSpeed(saved);
+      }
+    } catch {
+      /* local storage may be disabled */
+    }
+  }, []);
+
+  const stopLongPress = useCallback(() => {
+    const touch = touchRef.current;
+    if (touch?.timer) clearTimeout(touch.timer);
+    if (
+      touch?.rate &&
+      targetRef.current?.generation === touch.generation &&
+      artRef.current
+    )
+      artRef.current.playbackRate = touch.rate;
+    touchRef.current = null;
+    setLongPressing(false);
+  }, []);
+  useEffect(() => {
+    stopLongPress();
+    return stopLongPress;
+  }, [target?.generation, stopLongPress]);
+
+  useEffect(() => {
+    const handleKey = (event: KeyboardEvent) => {
+      const art = artRef.current;
+      const element = event.target as HTMLElement | null;
+      if (
+        !art ||
+        event.defaultPrevented ||
+        event.metaKey ||
+        event.ctrlKey ||
+        sourceDialogOpen ||
+        element?.closest(
+          'input,textarea,select,button,a,[contenteditable="true"],[role="dialog"],[role="menu"],[role="slider"],[role="button"],.art-setting,.art-contextmenu'
+        )
+      )
+        return;
+      if (event.altKey && event.key === 'ArrowLeft')
+        changeEpisode((targetRef.current?.episode || 0) - 1);
+      else if (event.altKey && event.key === 'ArrowRight')
+        nextEpisodeRef.current();
+      else if (event.altKey) return;
+      else if (event.key === ' ') {
+        if (art.video.paused) void art.play().catch(() => undefined);
+        else art.pause();
+      } else if (event.key === 'ArrowLeft')
+        art.currentTime = Math.max(0, art.currentTime - 10);
+      else if (event.key === 'ArrowRight')
+        art.currentTime = Math.min(art.duration || 0, art.currentTime + 10);
+      else if (event.key === 'ArrowUp')
+        art.volume = Math.min(1, art.volume + 0.1);
+      else if (event.key === 'ArrowDown')
+        art.volume = Math.max(0, art.volume - 0.1);
+      else if (event.key.toLowerCase() === 'f')
+        art.fullscreen = !art.fullscreen;
+      else return;
+      event.preventDefault();
+    };
+    document.addEventListener('keydown', handleKey);
+    return () => document.removeEventListener('keydown', handleKey);
+  }, [changeEpisode, sourceDialogOpen]);
+
+  const sourceHealth = useMemo(() => {
+    const health = new Map<string, SourceHealth>();
+    if (detail && (playback.state.ready || playback.status === 'failed'))
+      health.set(sourceKey(detail.source, detail.id), {
+        status:
+          playback.status === 'failed'
+            ? 'failed'
+            : ['buffering', 'recovering'].includes(playback.status)
+            ? 'buffering'
+            : playback.state.ready
+            ? 'playing'
+            : 'healthy',
+        checkedAt: Date.now(),
+        episodeNumber: episode + 1,
+        message:
+          playback.status === 'failed'
+            ? playback.state.error || '当前线路播放失败'
+            : ['buffering', 'recovering'].includes(playback.status)
+            ? '本集正在缓冲或恢复'
+            : playback.status === 'paused'
+            ? '本集已暂停'
+            : '本集播放数据',
+        quality: playback.levels.find(
+          (level) => level.index === playback.metrics.currentLevel
+        )?.label,
+      });
+    return health;
+  }, [
+    detail,
+    episode,
+    playback.status,
+    playback.state.ready,
+    playback.state.error,
+    playback.metrics.currentLevel,
+    playback.levels,
+  ]);
+
+  const openSources = () => {
+    setSourceSignal((signal) => signal + 1);
+    setSourceDialogOpen(true);
+  };
+  const retryPlayback = (automaticQuality = false) => {
+    const current =
+      checkpoint() || targetRef.current || pendingInitialRef.current;
+    if (!current) {
+      setRevision((value) => value + 1);
+      return;
+    }
+    void prepare(
+      {
+        ...current,
+        reason: 'retry',
+        quality: automaticQuality ? undefined : current.quality,
+      },
+      true,
+      false
+    );
+  };
+  const cancelPreparation = () => {
+    abortPreparation();
+    setPreparingTarget(false);
+    if (targetRef.current) setNotice('已取消切换，继续当前线路。');
+    else setInitialError('已取消加载。请选择线路或返回原线路继续播放。');
+  };
+  const sourcesPanel = (dialog = false) => (
+    <EpisodeSelector
+      totalEpisodes={detail?.episodes.length || 0}
+      value={episode + 1}
+      onChange={changeEpisode}
+      onSourceChange={changeSource}
+      currentSource={detail?.source || ''}
+      currentId={detail?.id || ''}
+      currentVideo={detail}
+      videoTitle={title}
+      availableSources={sources}
+      sourceSearchLoading={sourceLoading}
+      sourceSearchError={sourceError}
+      sourceHealth={sourceHealth}
+      openSourcesSignal={dialog ? sourceSignal + 1 : 0}
+    />
+  );
+  const status = (
+    <PlaybackStatus
+      playback={playback}
+      resolving={resolving || preparingTarget}
+      initialError={initialError}
+      retry={() => retryPlayback()}
+      onAutoQuality={() =>
+        playback.status === 'failed'
+          ? retryPlayback(true)
+          : playback.setQuality(-1)
+      }
+      onCancelPreparation={preparingTarget ? cancelPreparation : undefined}
+      onSources={openSources}
+      onPlay={() => {
+        void artRef.current?.play().catch(() => undefined);
+      }}
+      onReturn={canReturn ? returnToPrevious : undefined}
+      diagnostics={preferences.diagnostics}
+      playbackRate={artRef.current?.video.playbackRate || 1}
+      onDiagnosticsChange={(diagnostics) => setPreferences({ diagnostics })}
+      notice={notice}
+      onDismissNotice={() => setNotice('')}
+      onRestart={() => {
+        if (target) activate({ ...target, time: 0 });
+      }}
+    />
+  );
+
+  return (
+    <PageLayout activePath='/play'>
+      <div className='flex flex-col gap-4 px-5 py-4 lg:px-12 2xl:px-20'>
+        <div className='flex items-center justify-between gap-3'>
+          <h1 className='text-xl font-semibold text-gray-900 dark:text-gray-100'>
+            {title || '准备播放'}
+            {!!detail && detail.episodes.length > 1 && (
+              <span className='text-gray-500'>
+                {' '}
+                · {detail.episode_titles?.[episode] || `第 ${episode + 1} 集`}
+              </span>
+            )}
+          </h1>
+          <button
+            type='button'
+            aria-expanded={!collapsed}
+            aria-controls='episode-panel'
+            onClick={() => setCollapsed(!collapsed)}
+            className='hidden rounded-lg border border-gray-300 px-3 py-1.5 text-sm focus-visible:ring-2 focus-visible:ring-green-500 dark:border-gray-700 lg:block'
+          >
+            {collapsed ? '显示选集' : '隐藏选集'}
+          </button>
+        </div>
+        <div
+          className={`grid gap-4 lg:h-[500px] xl:h-[650px] 2xl:h-[750px] ${
+            collapsed ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-4'
+          }`}
+        >
+          <div
+            className={`relative h-[300px] overflow-hidden rounded-xl bg-black lg:h-full ${
+              collapsed ? 'col-span-1' : 'md:col-span-3'
+            }`}
+          >
+            <div
+              ref={containerRef}
+              className='h-full w-full'
+              onTouchStart={(event) => {
+                if (
+                  event.touches.length !== 1 ||
+                  !artRef.current ||
+                  (event.target as HTMLElement).closest(
+                    'button,.art-bottom,.art-setting'
+                  )
+                )
+                  return;
+                const point = event.touches[0];
+                const rect = event.currentTarget.getBoundingClientRect();
+                if (point.clientX - rect.left < rect.width * 0.7) return;
+                stopLongPress();
+                const touch = {
+                  x: point.clientX,
+                  y: point.clientY,
+                  generation: targetRef.current?.generation || 0,
+                } as NonNullable<typeof touchRef.current>;
+                touch.timer = setTimeout(() => {
+                  if (
+                    artRef.current &&
+                    targetRef.current?.generation === touch.generation
+                  ) {
+                    touch.rate = artRef.current.playbackRate;
+                    artRef.current.playbackRate = speedRef.current;
+                    setLongPressing(true);
+                  }
+                }, 500);
+                touchRef.current = touch;
+              }}
+              onTouchMove={(event) => {
+                const touch = touchRef.current;
+                const point = event.touches[0];
+                if (
+                  touch &&
+                  point &&
+                  (Math.abs(point.clientX - touch.x) > 10 ||
+                    Math.abs(point.clientY - touch.y) > 10)
+                )
+                  stopLongPress();
+              }}
+              onTouchEnd={stopLongPress}
+              onTouchCancel={stopLongPress}
+            />
+            {overlayRoot
+              ? createPortal(
+                  <>
+                    {status}
+                    {longPressing && (
+                      <div className='absolute inset-0 flex items-center justify-center text-3xl font-semibold text-green-400'>
+                        {longPressSpeed}× 快进
+                      </div>
+                    )}
+                  </>,
+                  overlayRoot
+                )
+              : status}
+          </div>
+          <div
+            id='episode-panel'
+            className={`h-[320px] lg:h-full ${
+              collapsed ? 'lg:hidden' : 'md:col-span-1'
+            } min-h-0 overflow-hidden`}
+          >
+            {sourcesPanel()}
+          </div>
+        </div>
+        <div className='flex flex-wrap items-center gap-4 text-sm text-gray-600 dark:text-gray-300'>
+          <label className='flex items-center gap-2'>
+            播放偏好
+            <select
+              aria-label='播放偏好'
+              value={preferences.mode}
+              onChange={(event) =>
+                setPreferences({
+                  mode: event.target.value as 'smooth' | 'quality',
+                })
+              }
+              className='rounded-lg border-gray-300 bg-white py-1 text-sm dark:border-gray-700 dark:bg-gray-900'
+            >
+              <option value='smooth'>流畅优先</option>
+              <option value='quality'>画质优先</option>
+            </select>
+          </label>
+          <label className='flex items-center gap-2'>
+            画质
+            {playback.levels.length > 1 ? (
+              <select
+                aria-label='画质选择'
+                value={playback.selectedQuality}
+                onChange={(event) =>
+                  playback.setQuality(Number(event.target.value))
+                }
+                className='rounded-lg border-gray-300 bg-white py-1 text-sm dark:border-gray-700 dark:bg-gray-900'
+              >
+                <option value={-1}>
+                  自动
+                  {playback.levels.find(
+                    (level) => level.index === playback.metrics.currentLevel
+                  )?.label
+                    ? ` · ${
+                        playback.levels.find(
+                          (level) =>
+                            level.index === playback.metrics.currentLevel
+                        )?.label
+                      }`
+                    : ''}
+                </option>
+                {playback.levels.map((level) => (
+                  <option key={level.index} value={level.index}>
+                    {level.label}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span>
+                {playback.levels[0]?.label || '原始画质'}
+                {playback.levels.length === 1
+                  ? ' · 此线路仅提供一种画质'
+                  : playback.state.engine === 'native'
+                  ? ' · 浏览器自动管理'
+                  : ''}
+              </span>
+            )}
+          </label>
+          <label className='flex items-center gap-2'>
+            长按快进
+            <select
+              aria-label='长按快进倍速'
+              value={longPressSpeed}
+              onChange={(event) => {
+                const value = Number(event.target.value);
+                speedRef.current = value;
+                setLongPressSpeed(value);
+                try {
+                  localStorage.setItem('longPressSeekSpeed', String(value));
+                } catch {
+                  /* unavailable */
+                }
+              }}
+              className='rounded-lg border-gray-300 bg-white py-1 text-sm dark:border-gray-700 dark:bg-gray-900'
+            >
+              {[1.5, 2, 2.5, 3, 4, 5].map((rate) => (
+                <option key={rate} value={rate}>
+                  {rate}×
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type='button'
+            onClick={() =>
+              setPreferences({ diagnostics: !preferences.diagnostics })
+            }
+            aria-expanded={preferences.diagnostics}
+            className='rounded-lg px-3 py-1.5 underline focus-visible:ring-2 focus-visible:ring-green-500'
+          >
+            播放诊断
+          </button>
+          {playback.selectedQuality !== -1 &&
+            ['buffering', 'recovering'].includes(playback.status) && (
+              <button
+                type='button'
+                className='text-green-600 underline dark:text-green-400'
+                onClick={() => playback.setQuality(-1)}
+              >
+                切回自动画质以减少缓冲
+              </button>
+            )}
+        </div>
+        {initialError && !target && (
+          <button
+            type='button'
+            className='self-start text-green-600 underline dark:text-green-400'
+            onClick={() =>
+              title
+                ? router.push(`/search?q=${encodeURIComponent(title)}`)
+                : router.back()
+            }
+          >
+            返回搜索
+          </button>
+        )}
+        {!!detail && (
+          <div className='grid gap-6 py-3 md:grid-cols-4'>
+            <div className='hidden md:block'>
+              <Image
+                src={processImageUrl(detail.poster)}
+                alt={detail.title}
+                width={384}
+                height={576}
+                className='aspect-[2/3] w-full rounded-xl object-cover'
+              />
+            </div>
+            <div className='md:col-span-3'>
+              <h2 className='flex items-center gap-3 text-2xl font-semibold'>
+                {detail.title}
+                <button
+                  type='button'
+                  aria-label={favorited ? '取消收藏' : '收藏影片'}
+                  aria-pressed={favorited}
+                  disabled={favoriteBusy}
+                  onClick={toggleFavorite}
+                  className='rounded-lg p-2 focus-visible:ring-2 focus-visible:ring-green-500'
+                >
+                  <Heart
+                    className={`h-6 w-6 ${
+                      favorited ? 'fill-red-500 text-red-500' : ''
+                    }`}
+                  />
+                </button>
+              </h2>
+              <div className='my-3 flex flex-wrap gap-3 text-sm text-gray-500 dark:text-gray-400'>
+                <span>{detail.year}</span>
+                <span>{detail.source_name}</span>
+                <span>{detail.type_name}</span>
+                <span>{detail.class}</span>
+              </div>
+              <p className='whitespace-pre-line leading-relaxed text-gray-700 dark:text-gray-300'>
+                {detail.desc}
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+      {sourceDialogOpen && (
+        <SourceDialog onClose={() => setSourceDialogOpen(false)}>
+          <p className='mb-3 text-sm text-gray-500 dark:text-gray-400'>
+            切换线路会尝试保留当前集和进度。不同版本可能有偏差；没有当前集的线路不会自动跳到第一集。
+          </p>
+          {notice && (
+            <p
+              role='status'
+              className='mb-3 text-sm text-amber-700 dark:text-amber-300'
+            >
+              {notice}
+            </p>
+          )}
+          <div className='min-h-0 flex-1'>{sourcesPanel(true)}</div>
+        </SourceDialog>
+      )}
+    </PageLayout>
+  );
+}

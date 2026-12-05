@@ -9,10 +9,6 @@ const nextConfig = {
   reactStrictMode: false,
   swcMinify: true,
 
-  experimental: {
-    allowedDevOrigins: ['127.0.0.1:3000', 'localhost:3000'],
-  },
-
   // Uncoment to add domain whitelist
   images: {
     unoptimized: true,
@@ -73,6 +69,20 @@ const withPWA = require('next-pwa')({
   disable: process.env.NODE_ENV === 'development',
   register: true,
   skipWaiting: true,
+  // Signed playlists/segments and authenticated APIs must never fall back to
+  // stale Workbox responses. Keep the default cache only for static assets.
+  runtimeCaching: [
+    {
+      urlPattern: ({ url, request }) =>
+        url.pathname.startsWith('/api/') ||
+        request.destination === 'video' ||
+        request.destination === 'audio' ||
+        /\.(?:m3u8|ts|m4s|mp4|aac|key)$/i.test(url.pathname) ||
+        (url.origin !== self.location.origin && request.destination === ''),
+      handler: 'NetworkOnly',
+    },
+    ...require('next-pwa/cache'),
+  ],
 });
 
 module.exports = withPWA(nextConfig);

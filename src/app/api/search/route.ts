@@ -1,57 +1,46 @@
 import { NextResponse } from 'next/server';
 
-import { getAvailableApiSites, getCacheTime } from '@/lib/config';
-import { searchFromApi } from '@/lib/downstream';
+import { getAvailableApiSites, getConfig } from '@/lib/config';
+import { createRequestScope, throwIfAborted } from '@/lib/request-control';
+import { searchSources, sourceCacheScope } from '@/lib/search-service';
 import { SearchResult } from '@/lib/types';
 
-// export const runtime = 'edge';
+const headers = { 'Cache-Control': 'private, no-store' };
 
+/** Compatibility JSON endpoint; playback should use a known detail or the SSE route. */
 export async function GET(request: Request) {
-  const { searchParams } = new URL(request.url);
-  const query = searchParams.get('q');
+  const query = new URL(request.url).searchParams.get('q')?.trim() || '';
+  if (!query) return NextResponse.json({ results: [] }, { headers });
+  if (query.length > 200)
+    return NextResponse.json({ error: '搜索词过长' }, { status: 400, headers });
 
-  if (!query) {
-    const cacheTime = await getCacheTime();
-    return NextResponse.json(
-      { results: [] },
-      {
-        headers: {
-          'Cache-Control': `public, max-age=${cacheTime}`,
-        },
-      }
-    );
-  }
-
-  const apiSites = await getAvailableApiSites();
-  const searchPromises = apiSites.map((site) => searchFromApi(site, query));
-
+  const scope = createRequestScope(request.signal, 4500);
+  const results: SearchResult[] = [];
   try {
-    // 增加总体搜索超时控制，防止个别慢源拖累整体响应速度
-    // 设置 4.5s 的软超时，超过时间的源将被跳过
-    const SEARCH_TIMEOUT = 4500;
-    const results = await Promise.all(
-      searchPromises.map((p) =>
-        Promise.race([
-          p,
-          new Promise<SearchResult[]>((resolve) =>
-            setTimeout(() => resolve([]), SEARCH_TIMEOUT)
-          ),
-        ])
-      )
-    );
-
-    const flattenedResults = results.flat();
-    const cacheTime = await getCacheTime();
-
+    const config = await getConfig();
+    const sites = await getAvailableApiSites();
+    throwIfAborted(scope.signal);
+    await searchSources(sites, query, {
+      signal: scope.signal,
+      concurrency: config.SiteConfig.SearchConcurrencyLimit,
+      maxPages: 1,
+      cacheScope: sourceCacheScope(sites),
+      onResults: (_site, pageResults) => results.push(...pageResults),
+    });
     return NextResponse.json(
-      { results: flattenedResults },
-      {
-        headers: {
-          'Cache-Control': `public, max-age=${cacheTime}`,
-        },
-      }
+      { results, partial: scope.signal.aborted },
+      { headers }
     );
-  } catch (error) {
-    return NextResponse.json({ error: '搜索失败' }, { status: 500 });
+  } catch {
+    if (request.signal.aborted)
+      return NextResponse.json(
+        { error: '请求已取消' },
+        { status: 499, headers }
+      );
+    if (scope.signal.aborted)
+      return NextResponse.json({ results, partial: true }, { headers });
+    return NextResponse.json({ error: '搜索失败' }, { status: 500, headers });
+  } finally {
+    scope.dispose();
   }
 }

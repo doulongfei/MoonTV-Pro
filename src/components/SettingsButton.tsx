@@ -3,15 +3,23 @@
 'use client';
 
 import { Settings, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+
+import {
+  DEFAULT_PLAYBACK_PREFERENCES,
+  usePlaybackPreferences,
+} from '@/lib/player/preferences';
 
 export const SettingsButton: React.FC = () => {
   const [isOpen, setIsOpen] = useState(false);
   const [defaultAggregateSearch, setDefaultAggregateSearch] = useState(true);
   const [doubanProxyUrl, setDoubanProxyUrl] = useState('');
   const [imageProxyUrl, setImageProxyUrl] = useState('');
-  const [enableOptimization, setEnableOptimization] = useState(true);
+  const { preferences, setPreferences } = usePlaybackPreferences();
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
   const [enableImageProxy, setEnableImageProxy] = useState(false);
   const [mounted, setMounted] = useState(false);
 
@@ -51,12 +59,6 @@ export const SettingsButton: React.FC = () => {
       } else if (defaultImageProxy) {
         setImageProxyUrl(defaultImageProxy);
       }
-
-      const savedEnableOptimization =
-        localStorage.getItem('enableOptimization');
-      if (savedEnableOptimization !== null) {
-        setEnableOptimization(JSON.parse(savedEnableOptimization));
-      }
     }
   }, []);
 
@@ -82,13 +84,6 @@ export const SettingsButton: React.FC = () => {
     }
   };
 
-  const handleOptimizationToggle = (value: boolean) => {
-    setEnableOptimization(value);
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('enableOptimization', JSON.stringify(value));
-    }
-  };
-
   const handleImageProxyToggle = (value: boolean) => {
     setEnableImageProxy(value);
     if (typeof window !== 'undefined') {
@@ -110,7 +105,7 @@ export const SettingsButton: React.FC = () => {
 
     // 重置所有状态
     setDefaultAggregateSearch(true);
-    setEnableOptimization(true);
+    setPreferences(DEFAULT_PLAYBACK_PREFERENCES);
     setDoubanProxyUrl('');
     setEnableImageProxy(!!defaultImageProxy);
     setImageProxyUrl(defaultImageProxy);
@@ -118,7 +113,6 @@ export const SettingsButton: React.FC = () => {
     // 保存到 localStorage
     if (typeof window !== 'undefined') {
       localStorage.setItem('defaultAggregateSearch', JSON.stringify(true));
-      localStorage.setItem('enableOptimization', JSON.stringify(true));
       localStorage.setItem('doubanProxyUrl', '');
       localStorage.setItem(
         'enableImageProxy',
@@ -127,6 +121,13 @@ export const SettingsButton: React.FC = () => {
       localStorage.setItem('imageProxyUrl', defaultImageProxy);
     }
   };
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const trigger = triggerRef.current;
+    closeButtonRef.current?.focus();
+    return () => trigger?.focus();
+  }, [isOpen]);
 
   // 设置面板内容
   const settingsPanel = (
@@ -138,11 +139,41 @@ export const SettingsButton: React.FC = () => {
       />
 
       {/* 设置面板 */}
-      <div className='fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-md bg-white dark:bg-gray-900 rounded-xl shadow-xl z-[1001] p-6'>
+      <div
+        ref={panelRef}
+        role='dialog'
+        aria-modal='true'
+        aria-labelledby='local-settings-title'
+        onKeyDown={(event) => {
+          event.stopPropagation();
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            handleClosePanel();
+          }
+          if (event.key === 'Tab') {
+            const controls = panelRef.current?.querySelectorAll<HTMLElement>(
+              'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex="0"]'
+            );
+            const first = controls?.[0];
+            const last = controls?.[controls.length - 1];
+            if (event.shiftKey && document.activeElement === first) {
+              event.preventDefault();
+              last?.focus();
+            } else if (!event.shiftKey && document.activeElement === last) {
+              event.preventDefault();
+              first?.focus();
+            }
+          }
+        }}
+        className='fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-md max-h-[90vh] overflow-y-auto bg-white dark:bg-gray-900 rounded-xl shadow-xl z-[1001] p-6'
+      >
         {/* 标题栏 */}
         <div className='flex items-center justify-between mb-6'>
           <div className='flex items-center gap-3'>
-            <h3 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
+            <h3
+              id='local-settings-title'
+              className='text-xl font-bold text-gray-800 dark:text-gray-200'
+            >
               本地设置
             </h3>
             <button
@@ -154,9 +185,11 @@ export const SettingsButton: React.FC = () => {
             </button>
           </div>
           <button
+            ref={closeButtonRef}
+            type='button'
             onClick={handleClosePanel}
             className='w-8 h-8 p-1 rounded-full flex items-center justify-center text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors'
-            aria-label='Close'
+            aria-label='关闭设置'
           >
             <X className='w-full h-full' />
           </button>
@@ -179,6 +212,7 @@ export const SettingsButton: React.FC = () => {
                 <input
                   type='checkbox'
                   className='sr-only peer'
+                  aria-label='默认聚合搜索结果'
                   checked={defaultAggregateSearch}
                   onChange={(e) => handleAggregateToggle(e.target.checked)}
                 />
@@ -188,29 +222,60 @@ export const SettingsButton: React.FC = () => {
             </label>
           </div>
 
-          {/* 优选和测速 */}
-          <div className='flex items-center justify-between'>
-            <div>
-              <h4 className='text-sm font-medium text-gray-700 dark:text-gray-300'>
-                启用优选和测速
-              </h4>
-              <p className='text-xs text-gray-500 dark:text-gray-400 mt-1'>
-                如出现播放器劫持问题可关闭
-              </p>
-            </div>
-            <label className='flex items-center cursor-pointer'>
-              <div className='relative'>
-                <input
-                  type='checkbox'
-                  className='sr-only peer'
-                  checked={enableOptimization}
-                  onChange={(e) => handleOptimizationToggle(e.target.checked)}
-                />
-                <div className='w-11 h-6 bg-gray-300 rounded-full peer-checked:bg-green-500 transition-colors dark:bg-gray-600'></div>
-                <div className='absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full transition-transform peer-checked:translate-x-5'></div>
-              </div>
+          <fieldset className='space-y-3'>
+            <legend className='text-sm font-medium text-gray-700 dark:text-gray-300'>
+              播放偏好
+            </legend>
+            <label className='flex items-start gap-3 cursor-pointer'>
+              <input
+                type='radio'
+                name='playback-mode'
+                value='smooth'
+                checked={preferences.mode === 'smooth'}
+                onChange={() => setPreferences({ mode: 'smooth' })}
+                className='mt-1 accent-green-600'
+              />
+              <span className='text-sm text-gray-700 dark:text-gray-300'>
+                流畅优先（默认）
+                <span className='block text-xs text-gray-500 dark:text-gray-400 mt-1'>
+                  根据线路状况选择更稳妥的画质，减少等待。
+                </span>
+              </span>
             </label>
-          </div>
+            <label className='flex items-start gap-3 cursor-pointer'>
+              <input
+                type='radio'
+                name='playback-mode'
+                value='quality'
+                checked={preferences.mode === 'quality'}
+                onChange={() => setPreferences({ mode: 'quality' })}
+                className='mt-1 accent-green-600'
+              />
+              <span className='text-sm text-gray-700 dark:text-gray-300'>
+                画质优先
+                <span className='block text-xs text-gray-500 dark:text-gray-400 mt-1'>
+                  带宽允许时保留更高画质；网络不足仍会调整。单画质线路无法降档。
+                </span>
+              </span>
+            </label>
+          </fieldset>
+
+          <label className='flex items-start justify-between gap-4 cursor-pointer'>
+            <span className='text-sm font-medium text-gray-700 dark:text-gray-300'>
+              默认展开播放诊断
+              <span className='block text-xs font-normal text-gray-500 dark:text-gray-400 mt-1'>
+                显示缓冲、片段下载和错误信息；关闭后仍可在播放器中展开。
+              </span>
+            </span>
+            <input
+              type='checkbox'
+              checked={preferences.diagnostics}
+              onChange={(event) =>
+                setPreferences({ diagnostics: event.target.checked })
+              }
+              className='mt-1 accent-green-600'
+            />
+          </label>
 
           {/* 豆瓣代理设置 */}
           <div className='space-y-3'>
@@ -226,6 +291,7 @@ export const SettingsButton: React.FC = () => {
               type='text'
               className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md text-sm bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 placeholder-gray-500 dark:placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent'
               placeholder='例如: https://proxy.example.com/fetch?url='
+              aria-label='豆瓣数据代理地址'
               value={doubanProxyUrl}
               onChange={(e) => handleDoubanProxyUrlChange(e.target.value)}
             />
@@ -246,6 +312,7 @@ export const SettingsButton: React.FC = () => {
                 <input
                   type='checkbox'
                   className='sr-only peer'
+                  aria-label='启用图片代理'
                   checked={enableImageProxy}
                   onChange={(e) => handleImageProxyToggle(e.target.checked)}
                 />
@@ -273,6 +340,7 @@ export const SettingsButton: React.FC = () => {
                   : 'border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/50 text-gray-400 dark:text-gray-500 placeholder-gray-400 dark:placeholder-gray-600 cursor-not-allowed'
               }`}
               placeholder='例如: https://imageproxy.example.com/?url='
+              aria-label='图片代理地址'
               value={imageProxyUrl}
               onChange={(e) => handleImageProxyUrlChange(e.target.value)}
               disabled={!enableImageProxy}
@@ -293,9 +361,13 @@ export const SettingsButton: React.FC = () => {
   return (
     <>
       <button
+        ref={triggerRef}
+        type='button'
+        aria-haspopup='dialog'
+        aria-expanded={isOpen}
         onClick={handleSettingsClick}
         className='w-10 h-10 p-2 rounded-full flex items-center justify-center text-gray-600 hover:bg-gray-200/50 dark:text-gray-300 dark:hover:bg-gray-700/50 transition-colors'
-        aria-label='Settings'
+        aria-label='本地设置'
       >
         <Settings className='w-full h-full' />
       </button>

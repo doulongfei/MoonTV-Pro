@@ -12,6 +12,7 @@ import {
   getSearchHistory,
   subscribeToDataUpdates,
 } from '@/lib/db.client';
+import { mergeSearchResults, streamSearch } from '@/lib/search-stream';
 import { SearchResult } from '@/lib/types';
 
 import PageLayout from '@/components/PageLayout';
@@ -27,13 +28,16 @@ function SearchPageClient() {
   const [isLoading, setIsLoading] = useState(false);
   const [showResults, setShowResults] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchRevision, setSearchRevision] = useState(0);
+  const query = searchParams.get('q') || '';
 
   // 获取默认聚合设置：只读取用户本地设置，默认为 true
   const getDefaultAggregate = () => {
     if (typeof window !== 'undefined') {
       const userSetting = localStorage.getItem('defaultAggregateSearch');
       if (userSetting !== null) {
-        return JSON.parse(userSetting);
+        return userSetting !== 'false';
       }
     }
     return true; // 默认启用聚合
@@ -87,7 +91,7 @@ function SearchPageClient() {
         }
       }
     });
-  }, [searchResults]);
+  }, [searchResults, searchQuery]);
 
   useEffect(() => {
     // 无搜索参数时聚焦搜索框
@@ -108,89 +112,51 @@ function SearchPageClient() {
   }, []);
 
   useEffect(() => {
-    // 当搜索参数变化时更新搜索状态
-    const query = searchParams.get('q');
-    if (query) {
-      setSearchQuery(query);
-      fetchSearchResults(query);
-
-      // 保存到搜索历史 (事件监听会自动更新界面)
-      addSearchHistory(query);
-    } else {
+    const controller = new AbortController();
+    let active = true;
+    if (!query.trim()) {
       setShowResults(false);
-    }
-  }, [searchParams]);
-
-  const fetchSearchResults = async (query: string) => {
-    try {
-      setIsLoading(true);
-      setSearchResults([]); // 清空旧结果
-      setShowResults(true);
-
-      const response = await fetch(
-        `/api/search/v2?q=${encodeURIComponent(query.trim())}`
-      );
-
-      if (!response.body) return;
-
-      const reader = response.body.getReader();
-      let buffer = '';
-
-      // eslint-disable-next-line no-constant-condition
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-
-        // 将 Uint8Array 转换为字符串
-        buffer += new TextDecoder().decode(value);
-
-        // 处理 SSE 消息格式
-        const messages = buffer.split('\n\n');
-        buffer = messages.pop() || ''; // 最后一个可能是不完整的，留给下次处理
-
-        for (const message of messages) {
-          if (message.startsWith('event: end')) {
-            setIsLoading(false);
-            return;
-          }
-
-          if (message.startsWith('data: ')) {
-            try {
-              const jsonStr = message.replace('data: ', '').trim();
-              if (jsonStr === '{}') continue;
-              const data = JSON.parse(jsonStr);
-              if (data.results && Array.isArray(data.results)) {
-                setSearchResults((prev) => [...prev, ...data.results]);
-              }
-            } catch (e) {
-              console.error('Error parsing stream chunk:', e);
-            }
-          }
-        }
-      }
-    } catch (error) {
-      console.error('Streaming search error:', error);
-    } finally {
       setIsLoading(false);
+      return () => controller.abort();
     }
-  };
+    setSearchQuery(query);
+    setIsLoading(true);
+    setSearchError(null);
+    setSearchResults([]);
+    setShowResults(true);
+    void addSearchHistory(query).catch(() => undefined);
+    void streamSearch(query, controller.signal, (results) => {
+      if (active)
+        setSearchResults((previous) => mergeSearchResults(previous, results));
+    })
+      .then(({ partial }) => {
+        if (active && partial)
+          setSearchError('部分线路暂未返回，已显示收到的搜索结果。');
+      })
+      .catch((error) => {
+        if (active && !controller.signal.aborted) {
+          setSearchError(
+            error instanceof Error ? error.message : '搜索暂时不可用'
+          );
+        }
+      })
+      .finally(() => {
+        if (active) setIsLoading(false);
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [query, searchRevision]);
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = searchQuery.trim().replace(/\s+/g, ' ');
     if (!trimmed) return;
-
-    // 回显搜索框
     setSearchQuery(trimmed);
-    setIsLoading(true);
-    setShowResults(true);
-
-    router.push(`/search?q=${encodeURIComponent(trimmed)}`);
-    // 直接发请求
-    fetchSearchResults(trimmed);
-
-    // 保存到搜索历史 (事件监听会自动更新界面)
-    addSearchHistory(trimmed);
+    // The URL effect is the sole request owner, including a retry of the same query.
+    if (trimmed === query) setSearchRevision((revision) => revision + 1);
+    else router.push(`/search?q=${encodeURIComponent(trimmed)}`);
   };
 
   return (
@@ -250,6 +216,23 @@ function SearchPageClient() {
                 </label>
               </div>
 
+              {searchError && (
+                <div
+                  role='status'
+                  className='mb-6 rounded-lg border border-amber-500/30 p-4 text-sm text-amber-700 dark:text-amber-300'
+                >
+                  {searchError}
+                  <button
+                    type='button'
+                    className='ml-3 underline'
+                    onClick={() =>
+                      setSearchRevision((revision) => revision + 1)
+                    }
+                  >
+                    重试搜索
+                  </button>
+                </div>
+              )}
               {isLoading && searchResults.length === 0 ? (
                 /* 初始全屏 Loading */
                 <div className='flex justify-center items-center h-40'>
@@ -300,7 +283,7 @@ function SearchPageClient() {
                           />
                         </div>
                       ))}
-                  
+
                   {/* 没有结果时的提示 */}
                   {!isLoading && searchResults.length === 0 && (
                     <div className='col-span-full text-center text-gray-500 py-8 dark:text-gray-400'>

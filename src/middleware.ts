@@ -116,6 +116,15 @@ function handleAuthFailure(
 
 // 判断是否需要跳过认证的路径
 function shouldSkipAuth(pathname: string): boolean {
+  // Versioned, public build assets contain no user data. Workers and SW updates
+  // must receive JavaScript even when no session cookie is present.
+  if (
+    pathname === '/sw.js' ||
+    /^\/workbox-[a-f0-9]+\.js$/.test(pathname) ||
+    /^\/player\/hls-\d+\.\d+\.\d+\.worker\.js$/.test(pathname)
+  ) {
+    return true;
+  }
   const skipPaths = [
     '/_next',
     '/favicon.ico',

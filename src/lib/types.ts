@@ -72,6 +72,10 @@ export interface SearchResult {
   title: string;
   poster: string;
   episodes: string[];
+  /** Source-provided labels aligned with episodes; missing/empty labels are unknown. */
+  episode_titles?: string[];
+  /** Name of the selected upstream playback group, when provided. */
+  play_source?: string;
   source: string;
   source_name: string;
   class?: string;
