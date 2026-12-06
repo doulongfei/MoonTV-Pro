@@ -2,6 +2,14 @@
 /* eslint-disable @typescript-eslint/no-var-requires */
 const nextConfig = {
   output: 'standalone',
+  env: {
+    // Public provenance only. Never embed deployment credentials in the client.
+    NEXT_PUBLIC_BUILD_VERSION:
+      process.env.VERCEL_GIT_COMMIT_SHA ||
+      process.env.GITHUB_SHA ||
+      process.env.NEXT_PUBLIC_BUILD_VERSION ||
+      'local-development',
+  },
   eslint: {
     dirs: ['src'],
   },
@@ -69,19 +77,49 @@ const withPWA = require('next-pwa')({
   disable: process.env.NODE_ENV === 'development',
   register: true,
   skipWaiting: true,
-  // Signed playlists/segments and authenticated APIs must never fall back to
-  // stale Workbox responses. Keep the default cache only for static assets.
+  // This plain service-worker script needs no extra Babel compilation pipeline.
+  importScripts: ['/player/pwa-cleanup-v2.js'],
+  cacheStartUrl: false,
+  dynamicStartUrl: false,
+  cacheOnFrontEndNav: false,
+  // Reconnecting the network must not reload an active player.
+  reloadOnOnline: false,
+  // Only explicit static assets may be cached. Navigation, RSC/data, APIs,
+  // signed media and unknown requests must never use old authenticated content.
   runtimeCaching: [
     {
       urlPattern: ({ url, request }) =>
+        request.mode === 'navigate' ||
+        request.destination === 'document' ||
         url.pathname.startsWith('/api/') ||
+        url.pathname.startsWith('/_next/data/') ||
+        request.destination === '' ||
         request.destination === 'video' ||
         request.destination === 'audio' ||
-        /\.(?:m3u8|ts|m4s|mp4|aac|key)$/i.test(url.pathname) ||
-        (url.origin !== self.location.origin && request.destination === ''),
+        /\.(?:m3u8|ts|m4s|mp4|mp3|webm|aac|key)$/i.test(url.pathname),
       handler: 'NetworkOnly',
     },
-    ...require('next-pwa/cache'),
+    {
+      urlPattern: ({ url, request }) =>
+        url.origin === self.location.origin &&
+        (url.pathname.startsWith('/_next/static/') ||
+          /^\/player\/hls-[\w.-]+\.worker\.js$/.test(url.pathname)) &&
+        ['script', 'style', 'worker', 'font'].includes(request.destination),
+      handler: 'CacheFirst',
+      options: {
+        cacheName: 'moontv-versioned-static-v2',
+        expiration: { maxEntries: 96, maxAgeSeconds: 30 * 24 * 60 * 60 },
+      },
+    },
+    {
+      urlPattern: ({ request }) => request.destination === 'image',
+      handler: 'StaleWhileRevalidate',
+      options: {
+        cacheName: 'moontv-images-v2',
+        expiration: { maxEntries: 64, maxAgeSeconds: 24 * 60 * 60 },
+      },
+    },
+    { urlPattern: () => true, handler: 'NetworkOnly' },
   ],
 });
 

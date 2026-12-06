@@ -13,6 +13,7 @@ import {
   deletePlayRecord,
   generateStorageKey,
   getAllPlayRecords,
+  loadPlayRecord,
   savePlayRecord,
 } from '@/lib/db.client';
 import { emptyPlaybackMetrics } from '@/lib/player/metrics';
@@ -37,6 +38,8 @@ jest.mock('@/hooks/usePlaybackSession', () => ({
 jest.mock('@/lib/db.client', () => ({
   deletePlayRecord: jest.fn(),
   getAllPlayRecords: jest.fn(),
+  loadPlayRecord: jest.fn(),
+  flushPlayRecordWrites: jest.fn(),
   savePlayRecord: jest.fn(async () => undefined),
   generateStorageKey: (source: string, id: string) => `${source}+${id}`,
   isFavorited: jest.fn(async () => false),
@@ -80,11 +83,16 @@ type SearchStream = {
   deliver: (results: SearchResult[]) => void;
   finish: () => void;
 };
-type DetailRequest = { source: string; signal?: AbortSignal | null };
+type DetailRequest = {
+  source: string;
+  fresh: boolean;
+  signal?: AbortSignal | null;
+};
 
 const mockSessionHook = jest.mocked(usePlaybackSession);
 const mockSearch = jest.mocked(streamSearch);
 const mockRecords = jest.mocked(getAllPlayRecords);
+const mockLoadRecord = jest.mocked(loadPlayRecord);
 const mockSave = jest.mocked(savePlayRecord);
 const mockDelete = jest.mocked(deletePlayRecord);
 const mockSuccess = jest.mocked(recordSuccessfulSource);
@@ -131,6 +139,9 @@ function record(detail: SearchResult, episode = 3, time = 16): PlayRecord {
     total_time: 1200,
     save_time: 1,
     search_title: detail.title,
+    episode_title: `第${episode}集`,
+    episode_key: `episode:${episode}`,
+    episode_identity_version: 1,
   };
 }
 
@@ -186,6 +197,11 @@ beforeEach(() => {
   detailRequests = [];
   details = new Map();
   mockRecords.mockResolvedValue({});
+  mockLoadRecord.mockImplementation(async (source, id) => {
+    const records = await mockRecords();
+    const saved = records[generateStorageKey(source, id)];
+    return saved ? { status: 'found', record: saved } : { status: 'empty' };
+  });
   mockSave.mockResolvedValue(undefined);
 
   playback = {
@@ -293,7 +309,11 @@ beforeEach(() => {
     async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), window.location.origin);
       const source = url.searchParams.get('source') || '';
-      detailRequests.push({ source, signal: init?.signal });
+      detailRequests.push({
+        source,
+        fresh: url.searchParams.get('fresh') === '1',
+        signal: init?.signal,
+      });
       const response = details.get(source);
       if (!response) throw new Error(`Unexpected detail request: ${source}`);
       return { ok: true, json: () => Promise.resolve(response) } as Response;
@@ -497,7 +517,7 @@ describe('playback page session integration', () => {
       });
       enter(short, explicitEpisode);
       const view = render(<PlaybackPageClient />);
-      await screen.findByText(/当前线路没有.*第 3 集/);
+      await screen.findByText(/当前线路.*第 ?3 ?集/);
       expect(attachments).toHaveLength(0);
       expect(mockSave).not.toHaveBeenCalled();
       expect(mockDelete).not.toHaveBeenCalled();
@@ -546,4 +566,442 @@ describe('playback page session integration', () => {
     ).toBe(true);
     expect(mockDelete).not.toHaveBeenCalled();
   });
+
+  it('waits for a slow authoritative history result instead of starting episode one after 1.5 seconds', async () => {
+    jest.useFakeTimers();
+    try {
+      const original = film('a');
+      const late = deferred<Awaited<ReturnType<typeof loadPlayRecord>>>();
+      details.set('a', original);
+      mockLoadRecord.mockReturnValue(late.promise);
+      enter(original);
+      render(<PlaybackPageClient />);
+      await screen.findByText('正在读取观看记录，确认续播位置…');
+      act(() => jest.advanceTimersByTime(2000));
+      expect(attachments).toHaveLength(0);
+      expect(mockSave).not.toHaveBeenCalled();
+      expect(
+        screen.getByRole('button', { name: '从本集开头播放' })
+      ).toBeInTheDocument();
+      await act(async () =>
+        late.resolve({ status: 'found', record: record(original, 3, 125) })
+      );
+      await waitFor(() => expect(attachments).toHaveLength(1));
+      expect(attachments[0].url).toBe(original.episodes[2]);
+      expect(attachments[0].options.startTime).toBe(125);
+    } finally {
+      cleanup();
+      jest.useRealTimers();
+    }
+  });
+
+  it.each([false, true])(
+    'does not let late history overwrite an explicit decision to start from the beginning (conflict=%s)',
+    async (conflict) => {
+      jest.useFakeTimers();
+      try {
+        const original = film('a');
+        const late = deferred<Awaited<ReturnType<typeof loadPlayRecord>>>();
+        details.set('a', original);
+        mockLoadRecord.mockReturnValue(late.promise);
+        enter(original);
+        render(<PlaybackPageClient />);
+        await screen.findByText('正在读取观看记录，确认续播位置…');
+        act(() => jest.advanceTimersByTime(1600));
+        fireEvent.click(screen.getByRole('button', { name: '从本集开头播放' }));
+        await waitFor(() => expect(attachments).toHaveLength(1));
+        expect(attachments[0].options.startTime).toBe(0);
+        await ready(attachments[0], 0);
+        await act(async () =>
+          late.resolve(
+            conflict
+              ? {
+                  status: 'conflict',
+                  record: record(original, 3, 125),
+                  localRecord: record(original, 2, 100),
+                  message: '稍后返回的记录冲突',
+                }
+              : { status: 'found', record: record(original, 3, 125) }
+          )
+        );
+        expect(attachments).toHaveLength(1);
+        expect(attachments[0].url).toBe(original.episodes[0]);
+        expect(
+          screen.queryByText('稍后返回的记录冲突')
+        ).not.toBeInTheDocument();
+        expect(mockSave).toHaveBeenCalledWith(
+          'a',
+          'a-id',
+          expect.objectContaining({ index: 1, play_time: 0 })
+        );
+      } finally {
+        cleanup();
+        jest.useRealTimers();
+      }
+    }
+  );
+
+  it('keeps a history error actionable and never treats it as an empty record', async () => {
+    const original = film('a');
+    details.set('a', original);
+    mockLoadRecord.mockResolvedValueOnce({
+      status: 'error',
+      message: '记录服务暂时不可用',
+    });
+    enter(original);
+    render(<PlaybackPageClient />);
+    await screen.findByText('记录服务暂时不可用');
+    expect(attachments).toHaveLength(0);
+    expect(mockSave).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '重新读取观看记录' }));
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    expect(attachments[0].url).toBe(original.episodes[0]);
+  });
+
+  it.each([
+    { button: '按服务器记录继续', episode: 3, time: 200 },
+    { button: '按本机位置继续', episode: 2, time: 100 },
+  ])(
+    'requires an explicit conflict choice before playback or saving ($button)',
+    async ({ button, episode, time }) => {
+      const original = film('a');
+      details.set('a', original);
+      mockLoadRecord.mockResolvedValue({
+        status: 'conflict',
+        record: { ...record(original, 3, 200), revision: 5 },
+        localRecord: { ...record(original, 2, 100), revision: 1 },
+        message: '服务器记录与本机未同步位置不同，请选择要继续的位置。',
+      });
+      enter(original);
+      render(<PlaybackPageClient />);
+      await screen.findByText('服务器记录：第3集 · 3:20');
+      expect(
+        screen.getByText('本机未同步记录：第2集 · 1:40')
+      ).toBeInTheDocument();
+      expect(attachments).toHaveLength(0);
+      expect(mockSave).not.toHaveBeenCalled();
+      expect(mockSuccess).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: button }));
+      await waitFor(() => expect(attachments).toHaveLength(1));
+      expect(attachments[0].url).toBe(original.episodes[episode - 1]);
+      expect(attachments[0].options.startTime).toBe(time);
+      expect(mockSave).not.toHaveBeenCalled();
+      await ready(attachments[0], time);
+      expect(mockSave).toHaveBeenCalledWith(
+        'a',
+        'a-id',
+        expect.objectContaining({
+          index: episode,
+          play_time: time,
+          revision: 5,
+        })
+      );
+    }
+  );
+
+  it('starts an explicit episode immediately, saves locally while its revision is unknown, then syncs the latest position', async () => {
+    const original = film('a');
+    const baseline = deferred<Awaited<ReturnType<typeof loadPlayRecord>>>();
+    details.set('a', original);
+    mockLoadRecord.mockReturnValue(baseline.promise);
+    enter(original, 2);
+    render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    expect(attachments[0].options.startTime).toBe(0);
+    await ready(attachments[0], 40);
+    expect(mockSave).toHaveBeenCalledWith(
+      'a',
+      'a-id',
+      expect.objectContaining({ index: 2, play_time: 40, revision: undefined }),
+      { localOnly: true }
+    );
+    attachments[0].video.currentTime = 55;
+    await act(async () =>
+      baseline.resolve({
+        status: 'found',
+        record: { ...record(original, 3, 500), revision: 7 },
+      })
+    );
+    expect(attachments).toHaveLength(1);
+    expect(attachments[0].video.currentTime).toBe(55);
+    expect(mockSave).toHaveBeenLastCalledWith(
+      'a',
+      'a-id',
+      expect.objectContaining({ index: 2, play_time: 55, revision: 7 })
+    );
+  });
+
+  it('never guesses revision zero when the explicit action baseline lookup fails', async () => {
+    const original = film('a');
+    details.set('a', original);
+    mockLoadRecord.mockResolvedValue({ status: 'error', message: 'offline' });
+    enter(original, 2);
+    render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    await ready(attachments[0], 40);
+    expect(mockSave.mock.calls.length).toBeGreaterThan(0);
+    expect(
+      mockSave.mock.calls.every(
+        ([, , saved, options]) =>
+          saved.revision === undefined && options?.localOnly === true
+      )
+    ).toBe(true);
+  });
+
+  it('reads a switched source baseline independently and ignores a late baseline from the old generation', async () => {
+    const original = film('a');
+    const next = film('b');
+    const oldBaseline = deferred<Awaited<ReturnType<typeof loadPlayRecord>>>();
+    const nextBaseline = deferred<Awaited<ReturnType<typeof loadPlayRecord>>>();
+    details.set('a', original);
+    details.set('b', next);
+    mockLoadRecord.mockImplementation((source) =>
+      source === 'a' ? oldBaseline.promise : nextBaseline.promise
+    );
+    enter(original, 3);
+    render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    await ready(attachments[0], 20);
+    await deliverSources([next]);
+    fireEvent.click(screen.getByRole('button', { name: '选择 b' }));
+    await waitFor(() => expect(attachments).toHaveLength(2));
+    await ready(attachments[1], 20);
+    expect(mockSave).toHaveBeenCalledWith(
+      'b',
+      'b-id',
+      expect.objectContaining({ play_time: 20, revision: undefined }),
+      { localOnly: true }
+    );
+    attachments[1].video.currentTime = 35;
+    await act(async () =>
+      nextBaseline.resolve({
+        status: 'found',
+        record: { ...record(next, 1, 500), revision: 4 },
+      })
+    );
+    await act(async () =>
+      oldBaseline.resolve({
+        status: 'found',
+        record: { ...record(original, 3, 700), revision: 99 },
+      })
+    );
+    expect(attachments).toHaveLength(2);
+    expect(attachments[1].video.currentTime).toBe(35);
+    const nextSaves = mockSave.mock.calls.filter(([source]) => source === 'b');
+    expect(nextSaves[nextSaves.length - 1][2]).toMatchObject({
+      index: 3,
+      play_time: 35,
+      revision: 4,
+    });
+    expect(nextSaves.some(([, , saved]) => saved.revision === 99)).toBe(false);
+  });
+
+  it('uses saved episode identity after reordering and asks before applying an unidentified legacy index', async () => {
+    const original = film('a');
+    const reordered = {
+      ...original,
+      episodes: [
+        original.episodes[2],
+        original.episodes[0],
+        original.episodes[1],
+      ],
+      episode_titles: ['EP03', '第1集', '第2集'],
+    };
+    details.set('a', reordered);
+    mockLoadRecord.mockResolvedValue({
+      status: 'found',
+      record: record(original, 3, 125),
+    });
+    enter(original);
+    const view = render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    expect(attachments[0].url).toBe(original.episodes[2]);
+    expect(attachments[0].options.startTime).toBe(125);
+    view.unmount();
+    attachments = [];
+    const legacy = record(original, 3, 125);
+    delete legacy.episode_key;
+    delete legacy.episode_title;
+    delete legacy.episode_identity_version;
+    mockLoadRecord.mockResolvedValue({ status: 'found', record: legacy });
+    enter(original);
+    render(<PlaybackPageClient />);
+    await screen.findByRole('button', { name: '按记录位置继续' });
+    expect(attachments).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: '按记录位置继续' }));
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    expect(attachments[0].url).toBe(reordered.episodes[2]);
+    expect(attachments[0].options.startTime).toBe(125);
+  });
+
+  it('can select another source through the real panel when the saved episode is missing on the initial source', async () => {
+    const RealSelector = jest.requireActual<
+      typeof import('@/components/EpisodeSelector')
+    >('@/components/EpisodeSelector').default;
+    mockSelector.mockImplementation((props) => <RealSelector {...props} />);
+    const short = film('a', 2);
+    const complete = film('b', 3);
+    details.set('a', short);
+    details.set('b', complete);
+    mockLoadRecord.mockResolvedValue({
+      status: 'found',
+      record: record(short, 3, 125),
+    });
+    enter(short);
+    render(<PlaybackPageClient />);
+    await screen.findByText(/当前线路无法确认/);
+    await deliverSources([complete]);
+    fireEvent.click(screen.getByRole('button', { name: '换源' }));
+    const sourceButton = screen.getByRole('button', {
+      name: '切换到 b 线路 的本集',
+    });
+    expect(sourceButton).not.toBeDisabled();
+    fireEvent.click(sourceButton);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    expect(attachments[0].url).toBe(complete.episodes[2]);
+    expect(attachments[0].options.startTime).toBe(125);
+    expect(mockSuccess).not.toHaveBeenCalled();
+    expect(mockSave).not.toHaveBeenCalled();
+    expect(
+      detailRequests.find((request) => request.source === 'b')?.fresh
+    ).toBe(true);
+  });
+
+  it('retains the return snapshot when refreshing the original source fails and retries that original target', async () => {
+    const original = film('a');
+    const candidate = film('b');
+    details.set('a', original);
+    details.set('b', candidate);
+    enter(original, 3);
+    render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    await ready(attachments[0], 125);
+    await deliverSources([candidate]);
+    fireEvent.click(screen.getByRole('button', { name: '选择 b' }));
+    await waitFor(() => expect(attachments).toHaveLength(2));
+    details.delete('a');
+    fireEvent.click(screen.getAllByRole('button', { name: '返回原线路' })[0]);
+    await screen.findByText('Unexpected detail request: a');
+    expect(
+      screen.getByRole('button', { name: '返回原线路' })
+    ).toBeInTheDocument();
+    details.set('a', original);
+    fireEvent.click(screen.getByRole('button', { name: '重试当前线路' }));
+    await waitFor(() => expect(attachments).toHaveLength(3));
+    expect(attachments[2].url).toBe(original.episodes[2]);
+    expect(attachments[2].options.startTime).toBe(125);
+    await ready(attachments[2]);
+    expect(
+      screen.queryByRole('button', { name: '返回原线路' })
+    ).not.toBeInTheDocument();
+  });
+
+  it('does not let automatic ended events cancel a user source preparation', async () => {
+    const original = film('a');
+    const candidate = film('b');
+    const delayedDetail = deferred<SearchResult>();
+    details.set('a', original);
+    details.set('b', delayedDetail.promise);
+    enter(original, 1);
+    render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    await ready(attachments[0], 1199);
+    await deliverSources([candidate]);
+    fireEvent.click(screen.getByRole('button', { name: '选择 b' }));
+    await waitFor(() =>
+      expect(detailRequests.some((request) => request.source === 'b')).toBe(
+        true
+      )
+    );
+    const art = mockArt.mock.results[0].value;
+    const ended = art.on.mock.calls.find(
+      ([event]: [string]) => event === 'video:ended'
+    )?.[1];
+    act(() => ended());
+    expect(
+      detailRequests.filter((request) => request.source === 'a')
+    ).toHaveLength(1);
+    expect(
+      detailRequests.find((request) => request.source === 'b')?.signal?.aborted
+    ).toBe(false);
+    await act(async () => delayedDetail.resolve(candidate));
+    await waitFor(() => expect(attachments).toHaveLength(2));
+    expect(attachments[1].url).toBe(candidate.episodes[0]);
+  });
+
+  it('handles same-component URL navigation while ignoring its own successful URL synchronization', async () => {
+    const original = film('a');
+    const next = film('b');
+    details.set('a', original);
+    details.set('b', next);
+    enter(original, 1);
+    const view = render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    await ready(attachments[0], 25);
+    const oldReady = attachments[0].options.onReady;
+    view.rerender(<PlaybackPageClient />);
+    expect(attachments).toHaveLength(1);
+    enter(next, 2);
+    view.rerender(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(2));
+    expect(streams[0].signal.aborted).toBe(true);
+    expect(attachments[0].detach).toHaveBeenCalled();
+    expect(attachments[1].url).toBe(next.episodes[1]);
+    await act(async () => oldReady?.());
+    expect(new URL(window.location.href).searchParams.get('source')).toBe('b');
+    await ready(attachments[1], 10);
+    view.rerender(<PlaybackPageClient />);
+    expect(attachments).toHaveLength(2);
+    expect(detailRequests).toHaveLength(2);
+  });
+
+  it('rejects a late ready callback once the browser URL already belongs to another navigation', async () => {
+    const original = film('a');
+    const next = film('b');
+    details.set('a', original);
+    details.set('b', next);
+    enter(original, 1);
+    const view = render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    enter(next, 2);
+    await act(async () => attachments[0].options.onReady?.());
+    expect(new URL(window.location.href).searchParams.get('source')).toBe('b');
+    expect(mockSuccess).not.toHaveBeenCalled();
+    view.rerender(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(2));
+    expect(attachments[1].url).toBe(next.episodes[1]);
+  });
+
+  it.each([false, true])(
+    'honors explicit source intent and aggregate recent-source preference (aggregate=%s)',
+    async (aggregate) => {
+      const first = film('a');
+      const remembered = film('b');
+      details.set('a', first);
+      details.set('b', remembered);
+      jest
+        .requireActual<typeof import('@/lib/player/source-selection')>(
+          '@/lib/player/source-selection'
+        )
+        .recordSuccessfulSource({ ...remembered, episodeNumber: 3 });
+      mockRecords.mockResolvedValue({
+        [generateStorageKey(first.source, first.id)]: record(first),
+        [generateStorageKey(remembered.source, remembered.id)]:
+          record(remembered),
+      });
+      enter(first);
+      if (aggregate)
+        window.history.replaceState(
+          null,
+          '',
+          `${window.location.href}&prefer=true`
+        );
+      render(<PlaybackPageClient />);
+      await waitFor(() => expect(attachments).toHaveLength(1));
+      expect(attachments[0].url).toBe(
+        (aggregate ? remembered : first).episodes[2]
+      );
+      expect(detailRequests[0].source).toBe(aggregate ? 'b' : 'a');
+    }
+  );
 });

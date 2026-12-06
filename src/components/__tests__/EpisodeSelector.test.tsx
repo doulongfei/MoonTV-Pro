@@ -221,4 +221,52 @@ describe('explicit current-episode source detection', () => {
     ).toBe(false);
     expect(mockProbe).not.toHaveBeenCalled();
   });
+
+  it('offers a real target episode even when the pending current source no longer has it', () => {
+    const onSourceChange = jest.fn();
+    render(
+      <EpisodeSelector
+        totalEpisodes={2}
+        value={3}
+        currentVideo={{ ...current, episodes: current.episodes.slice(0, 2) }}
+        currentSource={current.source}
+        currentId={current.id}
+        currentState='pending'
+        availableSources={[current, alternative]}
+        onSourceChange={onSourceChange}
+        openSourcesSignal={1}
+      />
+    );
+    expect(
+      screen.getByRole('button', { name: '待播放线路：当前源' })
+    ).not.toBeNull();
+    const choice = screen.getByRole('button', { name: '切换到 备用源 的本集' });
+    expect((choice as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(choice);
+    expect(onSourceChange).toHaveBeenCalledWith(
+      alternative.source,
+      alternative.id,
+      alternative.title
+    );
+    expect(mockProbe).not.toHaveBeenCalled();
+  });
+
+  it('labels an uncommitted selection as an attempt rather than the current playing source', () => {
+    render(
+      <EpisodeSelector
+        totalEpisodes={3}
+        value={3}
+        currentVideo={current}
+        currentSource={current.source}
+        currentId={current.id}
+        currentState='attempting'
+        availableSources={[current]}
+        openSourcesSignal={1}
+      />
+    );
+    expect(
+      screen.getByRole('button', { name: '正在尝试：当前源' })
+    ).not.toBeNull();
+    expect(screen.queryByText('当前线路')).toBeNull();
+  });
 });

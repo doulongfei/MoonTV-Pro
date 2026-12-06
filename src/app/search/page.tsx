@@ -129,9 +129,14 @@ function SearchPageClient() {
       if (active)
         setSearchResults((previous) => mergeSearchResults(previous, results));
     })
-      .then(({ partial }) => {
-        if (active && partial)
-          setSearchError('部分线路暂未返回，已显示收到的搜索结果。');
+      .then(({ partial, outcome }) => {
+        if (!active) return;
+        if (outcome === 'unavailable')
+          setSearchError(
+            '本次未能取得来源的有效响应，请稍后重试；这不代表没有该影片。'
+          );
+        else if (partial)
+          setSearchError('部分来源请求失败或超时，已保留收到的搜索结果。');
       })
       .catch((error) => {
         if (active && !controller.signal.aborted) {
@@ -285,7 +290,7 @@ function SearchPageClient() {
                       ))}
 
                   {/* 没有结果时的提示 */}
-                  {!isLoading && searchResults.length === 0 && (
+                  {!isLoading && !searchError && searchResults.length === 0 && (
                     <div className='col-span-full text-center text-gray-500 py-8 dark:text-gray-400'>
                       未找到相关结果
                     </div>

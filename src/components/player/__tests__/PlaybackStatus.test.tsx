@@ -195,4 +195,102 @@ describe('playback status controls', () => {
     view.unmount();
     expect(jest.getTimerCount()).toBe(0);
   });
+
+  it('keeps pending history distinct from an empty record and requires an explicit start action', () => {
+    const input = props();
+    const onStartWithoutHistory = jest.fn();
+    const onRetryHistory = jest.fn();
+    const view = render(
+      <PlaybackStatus
+        {...input}
+        history={{ status: 'pending' }}
+        onStartWithoutHistory={onStartWithoutHistory}
+        onRetryHistory={onRetryHistory}
+      />
+    );
+    expect(
+      screen.getByText('正在读取观看记录，确认续播位置…')
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: '从本集开头播放' })
+    ).not.toBeInTheDocument();
+    view.rerender(
+      <PlaybackStatus
+        {...input}
+        history={{ status: 'pending', delayed: true }}
+        onStartWithoutHistory={onStartWithoutHistory}
+        onRetryHistory={onRetryHistory}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: '从本集开头播放' }));
+    expect(onStartWithoutHistory).toHaveBeenCalledTimes(1);
+    expect(input.playback.attach).not.toHaveBeenCalled();
+    view.rerender(
+      <PlaybackStatus
+        {...input}
+        history={{ status: 'error', message: '记录服务暂时不可用' }}
+        onStartWithoutHistory={onStartWithoutHistory}
+        onRetryHistory={onRetryHistory}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: '重新读取观看记录' }));
+    expect(onRetryHistory).toHaveBeenCalledTimes(1);
+  });
+
+  it('exports page timings and build identity, then clears copied fallback text when the session changes', async () => {
+    const input = props();
+    const clipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
+    try {
+      const view = render(
+        <PlaybackStatus
+          {...input}
+          diagnostics
+          sessionKey='a:1'
+          buildVersion='review-build'
+          timings={{
+            historyMs: 100,
+            detailMs: 200,
+            playerModuleMs: 30,
+            operationToReadyMs: 1400,
+            entryToReadyMs: 1500,
+          }}
+        />
+      );
+      await act(async () =>
+        fireEvent.click(screen.getByRole('button', { name: '复制诊断信息' }))
+      );
+      const exported = JSON.parse(
+        (
+          screen.getByRole('textbox', {
+            name: '诊断信息',
+          }) as HTMLTextAreaElement
+        ).value
+      );
+      expect(exported.buildVersion).toBe('review-build');
+      expect(exported.pageTimings.entryToReadyMs).toBe(1500);
+      view.rerender(
+        <PlaybackStatus
+          {...input}
+          diagnostics
+          sessionKey='b:2'
+          buildVersion='review-build'
+        />
+      );
+      expect(
+        screen.queryByRole('textbox', { name: '诊断信息' })
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByText('无法自动复制，请选择下方文本复制')
+      ).not.toBeInTheDocument();
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: clipboard,
+      });
+    }
+  });
 });

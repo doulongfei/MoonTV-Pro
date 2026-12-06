@@ -13,6 +13,10 @@ import {
   saveFavorite,
   subscribeToDataUpdates,
 } from '@/lib/db.client';
+import {
+  getRecentSuccessfulSource,
+  selectInitialSource,
+} from '@/lib/player/source-selection';
 import { SearchResult } from '@/lib/types';
 import { processImageUrl } from '@/lib/utils';
 
@@ -196,23 +200,31 @@ export default function VideoCard({
   );
 
   const handleClick = useCallback(() => {
-    if (from === 'douban') {
-      router.push(
-        `/play?title=${encodeURIComponent(actualTitle.trim())}${
-          actualYear ? `&year=${actualYear}` : ''
-        }${actualSearchType ? `&stype=${actualSearchType}` : ''}`
-      );
-    } else if (actualSource && actualId) {
-      router.push(
-        `/play?source=${actualSource}&id=${actualId}&title=${encodeURIComponent(
-          actualTitle
-        )}${actualYear ? `&year=${actualYear}` : ''}${
-          isAggregate ? '&prefer=true' : ''
-        }${
-          actualQuery ? `&stitle=${encodeURIComponent(actualQuery.trim())}` : ''
-        }${actualSearchType ? `&stype=${actualSearchType}` : ''}`
-      );
+    if (from !== 'douban' && (!actualSource || !actualId)) return;
+    const query = new URLSearchParams({ title: actualTitle.trim() });
+    if (actualYear) query.set('year', actualYear);
+    if (actualSearchType) query.set('stype', actualSearchType);
+    if (actualQuery) query.set('stitle', actualQuery.trim());
+    if (from !== 'douban') {
+      const recent = isAggregate
+        ? getRecentSuccessfulSource({
+            title: actualTitle,
+            year: actualYear,
+          })
+        : undefined;
+      const preferred =
+        isAggregate && items
+          ? selectInitialSource(items, {
+              title: actualTitle,
+              year: actualYear,
+              episodeNumber: recent?.episodeNumber || 1,
+            })
+          : undefined;
+      query.set('source', preferred?.source || actualSource || '');
+      query.set('id', preferred?.id || actualId || '');
+      if (isAggregate) query.set('prefer', 'true');
     }
+    router.push(`/play?${query}`);
   }, [
     from,
     actualSource,
@@ -223,6 +235,7 @@ export default function VideoCard({
     isAggregate,
     actualQuery,
     actualSearchType,
+    items,
   ]);
 
   const config = useMemo(() => {

@@ -141,10 +141,12 @@ describe('manual source probe lifecycle', () => {
     await flushImport();
     const instance = mockHls.instances[0];
     const frag = {
+      type: 'main',
       sn: 3,
       level: 0,
       duration: 4,
       stats: { loaded: 2000, loading: { start: 100, end: 1100 } },
+      elementaryStreams: { video: { startPTS: 8, endPTS: 12 } },
     };
     instance.emit('manifest', { stats: { loading: { start: 20, end: 70 } } });
     instance.emit('loaded', { frag });
@@ -158,6 +160,69 @@ describe('manual source probe lifecycle', () => {
     });
     expect(instance.destroy).toHaveBeenCalledTimes(1);
     expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('ignores audio/init fragments and measures the same valid buffered video fragment', async () => {
+    const result = probePlaybackUrl('https://media.example/current.m3u8');
+    const success = jest.fn();
+    void result.then(success);
+    await flushImport();
+    const instance = mockHls.instances[0];
+    const audio = {
+      type: 'audio',
+      sn: 1,
+      level: 0,
+      duration: 2,
+      stats: { loaded: 100, loading: { start: 0, end: 100 } },
+      elementaryStreams: { audio: { startPTS: 0, endPTS: 2 } },
+    };
+    instance.emit('loaded', { frag: audio });
+    instance.emit('buffered', { frag: audio });
+    instance.emit('buffered', { frag: { ...audio, type: 'main' } });
+    instance.emit('buffered', {
+      frag: {
+        ...audio,
+        type: 'main',
+        sn: 'initSegment',
+        elementaryStreams: { video: { startPTS: 0, endPTS: 2 } },
+      },
+    });
+    await Promise.resolve();
+    expect(success).not.toHaveBeenCalled();
+    expect(instance.destroy).not.toHaveBeenCalled();
+    instance.emit('buffered', {
+      frag: {
+        type: 'main',
+        sn: 2,
+        level: 0,
+        duration: 10,
+        stats: { loaded: 20000, loading: { start: 500, end: 2500 } },
+        elementaryStreams: { video: { startPTS: 10, endPTS: 20 } },
+      },
+    });
+    await expect(result).resolves.toMatchObject({
+      throughputBytesPerSecond: 10000,
+      segmentDownloadMs: 2000,
+      segmentDurationSeconds: 10,
+    });
+    expect(instance.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports inconclusive timeout when only an audio track buffered', async () => {
+    const result = probePlaybackUrl('https://media.example/current.m3u8', {
+      timeoutMs: 100,
+    });
+    const rejected = expect(result).rejects.toMatchObject({
+      code: 'timeout',
+      message: '检测超时：限定时间内未确认视频片段，仍可直接尝试播放',
+    });
+    await flushImport();
+    mockHls.instances[0].emit('buffered', {
+      frag: { type: 'audio', sn: 1 },
+    });
+    jest.advanceTimersByTime(100);
+    await rejected;
+    expect(mockHls.instances[0].destroy).toHaveBeenCalledTimes(1);
   });
 
   it('retains an actionable HTTP failure reason and destroys the probe', async () => {

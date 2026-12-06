@@ -113,4 +113,37 @@ describe('scoped metadata request cache', () => {
       metadataCacheTtl([{ episodes: ['https://media.example/index.m3u8'] }])
     ).toBeLessThanOrEqual(30000);
   });
+
+  it('forces a new URL lookup and prevents a late predecessor from restoring stale data', async () => {
+    const cache = new SearchRequestCache<string>();
+    let resolveOld: (value: string) => void = () => undefined;
+    const oldRequest = cache.get(
+      'detail',
+      () =>
+        new Promise<string>((resolve) => {
+          resolveOld = resolve;
+        }),
+      { ttl: () => 30000 }
+    );
+    await Promise.resolve();
+    await expect(
+      cache.get('detail', async () => 'fresh-url', {
+        ttl: () => 30000,
+        fresh: true,
+      })
+    ).resolves.toBe('fresh-url');
+    resolveOld('old-url');
+    await expect(oldRequest).resolves.toBe('old-url');
+    const loader = jest.fn(async () => 'unused');
+    await expect(
+      cache.get('detail', loader, { ttl: () => 30000 })
+    ).resolves.toBe('fresh-url');
+    expect(loader).not.toHaveBeenCalled();
+    await expect(
+      cache.get('detail', async () => 'newer-url', {
+        ttl: () => 30000,
+        fresh: true,
+      })
+    ).resolves.toBe('newer-url');
+  });
 });

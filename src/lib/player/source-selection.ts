@@ -1,4 +1,4 @@
-import type { SearchResult } from '@/lib/types';
+import type { PlayRecord, SearchResult } from '@/lib/types';
 
 const SUCCESS_STORAGE_KEY = 'moontv:successful-sources:v1';
 export const SOURCE_SUCCESS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -49,7 +49,8 @@ export function getEpisodeUrl(
   return typeof url === 'string' && url.trim() ? url.trim() : null;
 }
 
-function normalizeEpisodeTitle(value: string) {
+export function episodeIdentityKey(value: string | undefined): string | null {
+  if (!value?.trim()) return null;
   const title = value
     .normalize('NFKC')
     .trim()
@@ -65,24 +66,26 @@ function normalizeEpisodeTitle(value: string) {
 export function resolveEpisodeMatch(
   current: EpisodeSource,
   target: EpisodeSource,
-  currentIndex: number
+  currentIndex: number,
+  requestedTitle?: string
 ): EpisodeMatch {
   const unavailable: EpisodeMatch = {
     index: null,
     exact: false,
     reason: 'unavailable',
   };
-  if (!getEpisodeUrl(current, currentIndex + 1)) return unavailable;
+  if (!Number.isInteger(currentIndex) || currentIndex < 0) return unavailable;
 
-  const currentTitle = current.episode_titles?.[currentIndex]?.trim();
+  const currentTitle =
+    requestedTitle?.trim() || current.episode_titles?.[currentIndex]?.trim();
   const targetHasTitles = target.episode_titles?.some((title) => title?.trim());
   if (currentTitle && targetHasTitles) {
-    const wantedTitle = normalizeEpisodeTitle(currentTitle);
+    const wantedTitle = episodeIdentityKey(currentTitle);
     const matchingIndices = (target.episode_titles || []).reduce<number[]>(
       (indices, title, index) => {
         if (
           title &&
-          normalizeEpisodeTitle(title) === wantedTitle &&
+          episodeIdentityKey(title) === wantedTitle &&
           getEpisodeUrl(target, index + 1)
         ) {
           indices.push(index);
@@ -111,6 +114,60 @@ export function resolveEpisodeIndex(
   currentIndex: number
 ): number | null {
   return resolveEpisodeMatch(current, target, currentIndex).index;
+}
+
+export interface ResumeEpisodeMatch {
+  index: number | null;
+  confirmed: boolean;
+  reason:
+    | 'identity'
+    | 'legacy-position'
+    | 'unavailable'
+    | 'ambiguous'
+    | 'version';
+}
+
+/** A saved position belongs to an episode identity, not its latest array order. */
+export function resolveResumeEpisode(
+  record: PlayRecord,
+  target: SearchResult
+): ResumeEpisodeMatch {
+  const unavailable: ResumeEpisodeMatch = {
+    index: null,
+    confirmed: false,
+    reason: 'unavailable',
+  };
+  if (
+    record.play_source &&
+    target.play_source &&
+    record.play_source !== target.play_source
+  )
+    return { ...unavailable, reason: 'version' };
+
+  const key = record.episode_key || episodeIdentityKey(record.episode_title);
+  if (key) {
+    const matches = (target.episode_titles || []).reduce<number[]>(
+      (indices, label, index) => {
+        if (
+          episodeIdentityKey(label) === key &&
+          getEpisodeUrl(target, index + 1)
+        )
+          indices.push(index);
+        return indices;
+      },
+      []
+    );
+    if (matches.length === 1)
+      return { index: matches[0], confirmed: true, reason: 'identity' };
+    return {
+      ...unavailable,
+      reason: matches.length > 1 ? 'ambiguous' : 'unavailable',
+    };
+  }
+
+  return getEpisodeUrl(target, record.index)
+    ? { index: record.index - 1, confirmed: false, reason: 'legacy-position' }
+    : unavailable;
 }
 
 function contentKey(title: string, year?: string) {
@@ -193,7 +250,9 @@ export function recordSuccessfulSource(
 }
 
 export function getRecentSuccessfulSource(
-  context: SourceSelectionContext,
+  context: Omit<SourceSelectionContext, 'episodeNumber'> & {
+    episodeNumber?: number;
+  },
   now = Date.now()
 ): SuccessRecord | undefined {
   return readSuccessRecords(now)
@@ -201,7 +260,8 @@ export function getRecentSuccessfulSource(
       (record) =>
         contentKey(record.title, record.year) ===
           contentKey(context.title, context.year) &&
-        record.episodeNumber === context.episodeNumber
+        (context.episodeNumber === undefined ||
+          record.episodeNumber === context.episodeNumber)
     )
     .sort((a, b) => b.checkedAt - a.checkedAt)[0];
 }

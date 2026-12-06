@@ -30,6 +30,8 @@ export interface DownstreamOptions {
   signal?: AbortSignal;
   /** Derived only from the request's authorized/available source configuration. */
   cacheScope?: string;
+  /** Explicit user retry/switch must resolve a fresh source URL. */
+  fresh?: boolean;
 }
 
 export interface SearchPage {
@@ -221,7 +223,11 @@ export function getDetailFromApi(
       if (apiSite.detail) return handleSpecialSourceDetail(id, apiSite, signal);
       throw apiError;
     },
-    { signal: options.signal, ttl: (result) => metadataCacheTtl([result]) }
+    {
+      signal: options.signal,
+      fresh: options.fresh,
+      ttl: (result) => metadataCacheTtl([result]),
+    }
   );
 }
 

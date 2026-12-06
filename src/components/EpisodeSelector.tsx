@@ -56,7 +56,9 @@ interface EpisodeSelectorProps {
   onSourceChange?: (source: string, id: string, title: string) => void;
   currentSource?: string;
   currentId?: string;
+  currentState?: 'committed' | 'attempting' | 'pending';
   currentVideo?: SearchResult;
+  requestedEpisodeTitle?: string;
   videoTitle?: string;
   videoYear?: string;
   availableSources?: SearchResult[];
@@ -85,7 +87,9 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
   onSourceChange,
   currentSource,
   currentId,
+  currentState = 'committed',
   currentVideo,
+  requestedEpisodeTitle,
   videoTitle,
   availableSources = [],
   sourceSearchLoading = false,
@@ -364,8 +368,19 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
                 const key = sourceKey(source.source, source.id);
                 const isCurrentSource =
                   source.source === currentSource && source.id === currentId;
+                const currentLabel =
+                  currentState === 'committed'
+                    ? '当前线路'
+                    : currentState === 'attempting'
+                    ? '正在尝试'
+                    : '待播放线路';
                 const match = current
-                  ? resolveEpisodeMatch(current, source, value - 1)
+                  ? resolveEpisodeMatch(
+                      current,
+                      source,
+                      value - 1,
+                      requestedEpisodeTitle
+                    )
                   : {
                       index: getEpisodeUrl(source, value) ? value - 1 : null,
                       exact: false,
@@ -424,7 +439,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
                       aria-pressed={isCurrentSource}
                       aria-label={
                         isCurrentSource
-                          ? `当前线路：${source.source_name}`
+                          ? `${currentLabel}：${source.source_name}`
                           : `切换到 ${source.source_name} 的本集`
                       }
                       onClick={() => {
@@ -467,7 +482,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
                           </span>
                           {isCurrentSource && (
                             <span className='text-green-600 dark:text-green-400'>
-                              当前线路
+                              {currentLabel}
                             </span>
                           )}
                           <span>

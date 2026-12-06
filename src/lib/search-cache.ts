@@ -30,6 +30,13 @@ export class SearchRequestCache<T> {
     this.entries.delete(key);
   }
 
+  invalidate(key: string) {
+    this.remove(key);
+    const pending = this.pending.get(key);
+    this.pending.delete(key);
+    pending?.controller.abort(abortError('Cached request invalidated'));
+  }
+
   private save(key: string, value: T, ttlMs: number) {
     if (ttlMs <= 0) return;
     const bytes = JSON.stringify(value).length * 2;
@@ -54,7 +61,12 @@ export class SearchRequestCache<T> {
   get(
     key: string,
     loader: (signal: AbortSignal) => Promise<T>,
-    options: { signal?: AbortSignal; ttl: (value: T) => number }
+    options: {
+      signal?: AbortSignal;
+      ttl: (value: T) => number;
+      /** Ignore both retained data and an older in-flight request. */
+      fresh?: boolean;
+    }
   ): Promise<T> {
     try {
       throwIfAborted(options.signal);
@@ -62,6 +74,7 @@ export class SearchRequestCache<T> {
       return Promise.reject(error);
     }
 
+    if (options.fresh) this.remove(key);
     const cached = this.entries.get(key);
     if (cached && cached.expiresAt > Date.now()) {
       this.entries.delete(key);
@@ -70,7 +83,7 @@ export class SearchRequestCache<T> {
     }
     if (cached) this.remove(key);
 
-    let pending = this.pending.get(key);
+    let pending = options.fresh ? undefined : this.pending.get(key);
     if (!pending || pending.controller.signal.aborted) {
       const controller = new AbortController();
       const created: PendingRequest<T> = {
@@ -84,7 +97,9 @@ export class SearchRequestCache<T> {
       };
       created.promise = created.promise
         .then((value) => {
-          if (!controller.signal.aborted)
+          // A forced refresh replaces the owner; its predecessor must not put
+          // an old address back into the cache when it completes later.
+          if (!controller.signal.aborted && this.pending.get(key) === created)
             this.save(key, value, options.ttl(value));
           return value;
         })

@@ -120,6 +120,7 @@ function shouldSkipAuth(pathname: string): boolean {
   // must receive JavaScript even when no session cookie is present.
   if (
     pathname === '/sw.js' ||
+    pathname === '/player/pwa-cleanup-v2.js' ||
     /^\/workbox-[a-f0-9]+\.js$/.test(pathname) ||
     /^\/player\/hls-\d+\.\d+\.\d+\.worker\.js$/.test(pathname)
   ) {

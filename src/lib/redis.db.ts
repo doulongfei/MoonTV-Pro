@@ -3,7 +3,19 @@
 import { Redis } from '@upstash/redis';
 
 import { AdminConfig } from './admin.types';
-import { Favorite, IStorage, PlayRecord } from './types';
+import { PLAY_RECORD_CAS_SCRIPT, publicPlayRecord } from './play-record-cas';
+import {
+  Favorite,
+  IStorage,
+  PlayRecord,
+  PlayRecordWriteCondition,
+  PlayRecordWriteResult,
+} from './types';
+import {
+  assertValidUsername,
+  escapeRedisGlob,
+  userNamespace,
+} from './username';
 
 // 搜索历史最大条数
 const SEARCH_HISTORY_LIMIT = 20;
@@ -17,7 +29,7 @@ export class RedisStorage implements IStorage {
 
   // ---------- 播放记录 ----------
   private prKey(user: string, key: string) {
-    return `u:${user}:pr:${key}`; // u:username:pr:source+id
+    return `${userNamespace(user)}:pr:${key}`;
   }
 
   async getPlayRecord(
@@ -25,13 +37,13 @@ export class RedisStorage implements IStorage {
     key: string
   ): Promise<PlayRecord | null> {
     const val = await this.client.get<PlayRecord>(this.prKey(userName, key));
-    // Upstash Redis automatically parses JSON if it was stored as JSON, 
-    // but here we might need to handle it carefully. 
+    // Upstash Redis automatically parses JSON if it was stored as JSON,
+    // but here we might need to handle it carefully.
     // If we store with JSON.stringify, we might get a string back or an object depending on how it's saved.
     // Let's assume consistent behavior: we store strings or objects.
     // The previous implementation used JSON.stringify.
     // Upstash client can handle objects directly.
-    return val || null;
+    return publicPlayRecord(val);
   }
 
   async setPlayRecord(
@@ -39,25 +51,56 @@ export class RedisStorage implements IStorage {
     key: string,
     record: PlayRecord
   ): Promise<void> {
-    await this.client.set(this.prKey(userName, key), record);
+    const result = await this.compareAndSetPlayRecord(userName, key, record, {
+      expectedRevision: record.revision || 0,
+    });
+    if (!result.applied)
+      throw new Error('播放记录已被更新，请读取最新记录后重试');
+  }
+
+  async compareAndSetPlayRecord(
+    userName: string,
+    key: string,
+    record: PlayRecord,
+    condition: PlayRecordWriteCondition
+  ): Promise<PlayRecordWriteResult> {
+    const result = await this.client.eval<
+      [string, number, string, number],
+      [number, unknown, ('superseded' | 'revision')?]
+    >(
+      PLAY_RECORD_CAS_SCRIPT,
+      [this.prKey(userName, key)],
+      [
+        JSON.stringify(publicPlayRecord(record)),
+        condition.expectedRevision,
+        condition.writerId || '',
+        condition.sequence || 0,
+      ]
+    );
+    return {
+      applied: Number(result[0]) === 1,
+      record: publicPlayRecord(result[1]),
+      ...(result[2] ? { conflict: result[2] } : {}),
+    };
   }
 
   async getAllPlayRecords(
     userName: string
   ): Promise<Record<string, PlayRecord>> {
-    const pattern = `u:${userName}:pr:*`;
+    const prefix = `${userNamespace(userName)}:pr:`;
+    const pattern = `${escapeRedisGlob(prefix)}*`;
     const keys = await this.client.keys(pattern);
     if (keys.length === 0) return {};
-    
+
     // mget in upstash returns array of values
     const values = await this.client.mget<PlayRecord[]>(...keys);
-    
+
     const result: Record<string, PlayRecord> = {};
     keys.forEach((fullKey: string, idx: number) => {
-      const rec = values[idx];
-      if (rec) {
+      const rec = publicPlayRecord(values[idx]);
+      if (rec && fullKey.startsWith(prefix)) {
         // 截取 source+id 部分
-        const keyPart = fullKey.replace(`u:${userName}:pr:`, '');
+        const keyPart = fullKey.slice(prefix.length);
         result[keyPart] = rec;
       }
     });
@@ -70,7 +113,7 @@ export class RedisStorage implements IStorage {
 
   // ---------- 收藏 ----------
   private favKey(user: string, key: string) {
-    return `u:${user}:fav:${key}`;
+    return `${userNamespace(user)}:fav:${key}`;
   }
 
   async getFavorite(userName: string, key: string): Promise<Favorite | null> {
@@ -87,17 +130,18 @@ export class RedisStorage implements IStorage {
   }
 
   async getAllFavorites(userName: string): Promise<Record<string, Favorite>> {
-    const pattern = `u:${userName}:fav:*`;
+    const prefix = `${userNamespace(userName)}:fav:`;
+    const pattern = `${escapeRedisGlob(prefix)}*`;
     const keys = await this.client.keys(pattern);
     if (keys.length === 0) return {};
-    
+
     const values = await this.client.mget<Favorite[]>(...keys);
-    
+
     const result: Record<string, Favorite> = {};
     keys.forEach((fullKey: string, idx: number) => {
       const fav = values[idx];
-      if (fav) {
-        const keyPart = fullKey.replace(`u:${userName}:fav:`, '');
+      if (fav && fullKey.startsWith(prefix)) {
+        const keyPart = fullKey.slice(prefix.length);
         result[keyPart] = fav;
       }
     });
@@ -110,10 +154,11 @@ export class RedisStorage implements IStorage {
 
   // ---------- 用户注册 / 登录 ----------
   private userPwdKey(user: string) {
-    return `u:${user}:pwd`;
+    return `${userNamespace(user)}:pwd`;
   }
 
   async registerUser(userName: string, password: string): Promise<void> {
+    assertValidUsername(userName);
     // 简单存储明文密码，生产环境应加密
     await this.client.set(this.userPwdKey(userName), password);
   }
@@ -144,14 +189,16 @@ export class RedisStorage implements IStorage {
     await this.client.del(this.shKey(userName));
 
     // 删除播放记录
-    const playRecordPattern = `u:${userName}:pr:*`;
+    const playRecordPattern = `${escapeRedisGlob(
+      userNamespace(userName)
+    )}:pr:*`;
     const playRecordKeys = await this.client.keys(playRecordPattern);
     if (playRecordKeys.length > 0) {
       await this.client.del(...playRecordKeys);
     }
 
     // 删除收藏夹
-    const favoritePattern = `u:${userName}:fav:*`;
+    const favoritePattern = `${escapeRedisGlob(userNamespace(userName))}:fav:*`;
     const favoriteKeys = await this.client.keys(favoritePattern);
     if (favoriteKeys.length > 0) {
       await this.client.del(...favoriteKeys);
@@ -160,7 +207,7 @@ export class RedisStorage implements IStorage {
 
   // ---------- 搜索历史 ----------
   private shKey(user: string) {
-    return `u:${user}:sh`; // u:username:sh
+    return `${userNamespace(user)}:sh`;
   }
 
   async getSearchHistory(userName: string): Promise<string[]> {

@@ -1,8 +1,9 @@
 import { NextResponse } from 'next/server';
 
-import { getAvailableApiSites, getConfig } from '@/lib/config';
+import { availableApiSites, getConfig } from '@/lib/config';
 import { createRequestScope, throwIfAborted } from '@/lib/request-control';
 import { searchSources, sourceCacheScope } from '@/lib/search-service';
+import { completeSearch, SEARCH_DEADLINE_MS } from '@/lib/search-types';
 import { SearchResult } from '@/lib/types';
 
 const headers = { 'Cache-Control': 'private, no-store' };
@@ -14,13 +15,13 @@ export async function GET(request: Request) {
   if (query.length > 200)
     return NextResponse.json({ error: '搜索词过长' }, { status: 400, headers });
 
-  const scope = createRequestScope(request.signal, 4500);
+  const scope = createRequestScope(request.signal, SEARCH_DEADLINE_MS);
   const results: SearchResult[] = [];
   try {
-    const config = await getConfig();
-    const sites = await getAvailableApiSites();
+    const config = await getConfig(scope.signal);
+    const sites = availableApiSites(config);
     throwIfAborted(scope.signal);
-    await searchSources(sites, query, {
+    const summary = await searchSources(sites, query, {
       signal: scope.signal,
       concurrency: config.SiteConfig.SearchConcurrencyLimit,
       maxPages: 1,
@@ -28,18 +29,34 @@ export async function GET(request: Request) {
       onResults: (_site, pageResults) => results.push(...pageResults),
     });
     return NextResponse.json(
-      { results, partial: scope.signal.aborted },
+      { results, ...completeSearch(summary) },
       { headers }
     );
-  } catch {
+  } catch (error) {
     if (request.signal.aborted)
       return NextResponse.json(
         { error: '请求已取消' },
         { status: 499, headers }
       );
-    if (scope.signal.aborted)
-      return NextResponse.json({ results, partial: true }, { headers });
-    return NextResponse.json({ error: '搜索失败' }, { status: 500, headers });
+    if (scope.signal.aborted || (error as Error).name === 'TimeoutError')
+      return NextResponse.json(
+        {
+          results,
+          partial: true,
+          outcome: 'unavailable',
+          error: '搜索准备超时，请重试',
+        },
+        { status: 504, headers }
+      );
+    return NextResponse.json(
+      {
+        results,
+        partial: true,
+        outcome: 'unavailable',
+        error: '搜索暂时不可用，请重试',
+      },
+      { status: 503, headers }
+    );
   } finally {
     scope.dispose();
   }

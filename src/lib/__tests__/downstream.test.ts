@@ -292,4 +292,26 @@ describe('downstream metadata boundary', () => {
     expect(results[0].id).toBe('123');
     expect(global.fetch).toHaveBeenCalledTimes(2);
   });
+
+  it('bypasses retained detail metadata when a user explicitly retries', async () => {
+    let address = 'https://cdn.example/old.m3u8';
+    global.fetch = jest.fn(async () =>
+      jsonResponse({
+        list: [{ ...item, vod_play_url: `正片$${address}` }],
+      })
+    );
+    const options = { cacheScope: 'fresh-detail-regression' };
+    expect((await getDetailFromApi(site, '123', options)).episodes).toEqual([
+      address,
+    ]);
+    address = 'https://cdn.example/refreshed.m3u8';
+    expect((await getDetailFromApi(site, '123', options)).episodes).toEqual([
+      'https://cdn.example/old.m3u8',
+    ]);
+    expect(
+      (await getDetailFromApi(site, '123', { ...options, fresh: true }))
+        .episodes
+    ).toEqual([address]);
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
 });

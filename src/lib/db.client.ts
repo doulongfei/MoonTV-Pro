@@ -15,20 +15,10 @@
  */
 
 import { getAuthInfoFromBrowserCookie } from './auth';
-
-// ---- 类型 ----
-export interface PlayRecord {
-  title: string;
-  source_name: string;
-  year: string;
-  cover: string;
-  index: number; // 第几集
-  total_episodes: number; // 总集数
-  play_time: number; // 播放进度（秒）
-  total_time: number; // 总进度（秒）
-  save_time: number; // 记录保存时间（时间戳）
-  search_title?: string; // 搜索时使用的标题
-}
+import type { PlayRecordLoadResult } from './play-record-sync';
+import { fetchRecordResponse, PlayRecordSync } from './play-record-sync';
+import type { PlayRecord } from './types';
+export type { PlayRecord } from './types';
 
 // ---- 收藏类型 ----
 export interface Favorite {
@@ -159,14 +149,15 @@ class HybridCacheManager {
   /**
    * 获取缓存的播放记录
    */
-  getCachedPlayRecords(): Record<string, PlayRecord> | null {
-    const username = this.getCurrentUsername();
+  getCachedPlayRecords(owner?: string): Record<string, PlayRecord> | null {
+    const username = owner || this.getCurrentUsername();
     if (!username) return null;
 
     const userCache = this.getUserCache(username);
     const cached = userCache.playRecords;
 
-    if (cached && this.isCacheValid(cached)) {
+    // A local checkpoint is durable, even when the network is unavailable.
+    if (cached && cached.version === CACHE_VERSION) {
       return cached.data;
     }
 
@@ -176,8 +167,8 @@ class HybridCacheManager {
   /**
    * 缓存播放记录
    */
-  cachePlayRecords(data: Record<string, PlayRecord>): void {
-    const username = this.getCurrentUsername();
+  cachePlayRecords(data: Record<string, PlayRecord>, owner?: string): void {
+    const username = owner || this.getCurrentUsername();
     if (!username) return;
 
     const userCache = this.getUserCache(username);
@@ -273,7 +264,10 @@ class HybridCacheManager {
           try {
             const cache = JSON.parse(localStorage.getItem(key) || '{}');
             // 检查是否有任何缓存数据过期
-            let hasValidData = false;
+            let hasValidData = Boolean(
+              cache.playRecords?.data &&
+                Object.keys(cache.playRecords.data).length
+            );
             for (const [, cacheData] of Object.entries(cache)) {
               if (cacheData && this.isCacheValid(cacheData as CacheData<any>)) {
                 hasValidData = true;
@@ -317,10 +311,7 @@ async function handleDatabaseOperationFailure(
 
     switch (dataType) {
       case 'playRecords':
-        freshData = await fetchFromApi<Record<string, PlayRecord>>(
-          `/api/playrecords`
-        );
-        cacheManager.cachePlayRecords(freshData);
+        freshData = await getPlayRecordSync().refresh();
         eventName = 'playRecordsUpdated';
         break;
       case 'favorites':
@@ -355,9 +346,13 @@ if (typeof window !== 'undefined') {
 
 // ---- 工具函数 ----
 async function fetchFromApi<T>(path: string): Promise<T> {
-  const res = await fetch(path);
-  if (!res.ok) throw new Error(`请求 ${path} 失败: ${res.status}`);
-  return (await res.json()) as T;
+  const owner = getAuthInfoFromBrowserCookie()?.username;
+  const { status, data } = await fetchRecordResponse(path);
+  if (status < 200 || status >= 300)
+    throw new Error(`请求 ${path} 失败: ${status}`);
+  if (getAuthInfoFromBrowserCookie()?.username !== owner)
+    throw new Error('登录状态已改变，请刷新页面');
+  return data as T;
 }
 
 /**
@@ -367,194 +362,159 @@ export function generateStorageKey(source: string, id: string): string {
   return `${source}+${id}`;
 }
 
-// ---- API ----
-/**
- * 读取全部播放记录。
- * D1 存储模式下使用混合缓存策略：优先返回缓存数据，后台异步同步最新数据。
- * 在服务端渲染阶段 (window === undefined) 时返回空对象，避免报错。
- */
+const playRecordClients = new Map<string, PlayRecordSync>();
+
+function publishPlayRecords(records: Record<string, PlayRecord>) {
+  window.dispatchEvent(
+    new CustomEvent('playRecordsUpdated', { detail: records })
+  );
+}
+
+function readLocalPlayRecords(): Record<string, PlayRecord> {
+  const raw = localStorage.getItem(PLAY_RECORDS_KEY);
+  return raw ? JSON.parse(raw) : {};
+}
+
+function getPlayRecordSync(): PlayRecordSync {
+  const owner = getAuthInfoFromBrowserCookie()?.username;
+  if (!owner) throw new Error('登录已失效，请重新登录');
+  let client = playRecordClients.get(owner);
+  if (!client) {
+    client = new PlayRecordSync({
+      read: () => cacheManager.getCachedPlayRecords(owner) || {},
+      write: (records) => cacheManager.cachePlayRecords(records, owner),
+      publish: publishPlayRecords,
+      isCurrent: () => getAuthInfoFromBrowserCookie()?.username === owner,
+    });
+    playRecordClients.set(owner, client);
+  }
+  return client;
+}
+
+/** List views may render durable local checkpoints while a guarded refresh runs. */
 export async function getAllPlayRecords(): Promise<Record<string, PlayRecord>> {
-  // 服务器端渲染阶段直接返回空，交由客户端 useEffect 再行请求
-  if (typeof window === 'undefined') {
-    return {};
-  }
-
-  // D1 存储模式：使用混合缓存策略
-  if (STORAGE_TYPE !== 'localstorage') {
-    // 优先从缓存获取数据
-    const cachedData = cacheManager.getCachedPlayRecords();
-
-    if (cachedData) {
-      // 返回缓存数据，同时后台异步更新
-      fetchFromApi<Record<string, PlayRecord>>(`/api/playrecords`)
-        .then((freshData) => {
-          // 只有数据真正不同时才更新缓存
-          if (JSON.stringify(cachedData) !== JSON.stringify(freshData)) {
-            cacheManager.cachePlayRecords(freshData);
-            // 触发数据更新事件，供组件监听
-            window.dispatchEvent(
-              new CustomEvent('playRecordsUpdated', {
-                detail: freshData,
-              })
-            );
-          }
-        })
-        .catch((err) => {
-          console.warn('后台同步播放记录失败:', err);
-        });
-
-      return cachedData;
-    } else {
-      // 缓存为空，直接从 API 获取并缓存
-      try {
-        const freshData = await fetchFromApi<Record<string, PlayRecord>>(
-          `/api/playrecords`
-        );
-        cacheManager.cachePlayRecords(freshData);
-        return freshData;
-      } catch (err) {
-        console.error('获取播放记录失败:', err);
-        return {};
-      }
-    }
-  }
-
-  // localstorage 模式
+  if (typeof window === 'undefined') return {};
   try {
-    const raw = localStorage.getItem(PLAY_RECORDS_KEY);
-    if (!raw) return {};
-    return JSON.parse(raw) as Record<string, PlayRecord>;
-  } catch (err) {
-    console.error('读取播放记录失败:', err);
+    if (STORAGE_TYPE === 'localstorage') return readLocalPlayRecords();
+    const client = getPlayRecordSync();
+    const cached = cacheManager.getCachedPlayRecords();
+    if (cached) {
+      void client.refresh().catch(() => undefined);
+      return client.records();
+    }
+    return await client.refresh().catch(() => client.records());
+  } catch {
+    // Listing history must not prevent independent favorites/home content from rendering.
     return {};
   }
 }
 
-/**
- * 保存播放记录。
- * D1 存储模式下使用乐观更新：先更新缓存（立即生效），再异步同步到数据库。
- */
+/** Playback must distinguish a confirmed empty record from an unavailable server. */
+export async function loadPlayRecord(
+  source: string,
+  id: string,
+  { signal }: { signal?: AbortSignal } = {}
+): Promise<PlayRecordLoadResult> {
+  if (typeof window === 'undefined' || signal?.aborted)
+    return { status: 'error', message: '读取已取消' };
+  const key = generateStorageKey(source, id);
+  try {
+    if (STORAGE_TYPE !== 'localstorage')
+      return getPlayRecordSync().load(key, signal);
+    const record = readLocalPlayRecords()[key];
+    return record ? { status: 'found', record } : { status: 'empty' };
+  } catch (error) {
+    return {
+      status: 'error',
+      message:
+        error instanceof Error ? error.message : '观看记录读取失败，请重试',
+    };
+  }
+}
+
+/** Resolves after the local checkpoint is saved and the latest snapshot is queued. */
 export async function savePlayRecord(
   source: string,
   id: string,
-  record: PlayRecord
+  record: PlayRecord,
+  options: { localOnly?: boolean } = {}
 ): Promise<void> {
+  if (typeof window === 'undefined') return;
   const key = generateStorageKey(source, id);
-
-  // D1 存储模式：乐观更新策略
   if (STORAGE_TYPE !== 'localstorage') {
-    // 立即更新缓存
-    const cachedRecords = cacheManager.getCachedPlayRecords() || {};
-    cachedRecords[key] = record;
-    cacheManager.cachePlayRecords(cachedRecords);
-
-    // 触发立即更新事件
-    window.dispatchEvent(
-      new CustomEvent('playRecordsUpdated', {
-        detail: cachedRecords,
-      })
-    );
-
-    // 异步同步到数据库
-    try {
-      const res = await fetch('/api/playrecords', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ key, record }),
-      });
-
-      if (!res.ok) {
-        throw new Error(`保存播放记录失败: ${res.status}`);
-      }
-    } catch (err) {
-      await handleDatabaseOperationFailure('playRecords', err);
-      throw err;
-    }
+    getPlayRecordSync().save(key, record, options);
     return;
   }
+  const records = { ...readLocalPlayRecords(), [key]: record };
+  localStorage.setItem(PLAY_RECORDS_KEY, JSON.stringify(records));
+  publishPlayRecords(records);
+}
 
-  // localstorage 模式
-  if (typeof window === 'undefined') {
-    console.warn('无法在服务端保存播放记录到 localStorage');
-    return;
-  }
-
+export function flushPlayRecordWrites(
+  options: { keepalive?: boolean } = {}
+): void {
+  if (typeof window === 'undefined' || STORAGE_TYPE === 'localstorage') return;
   try {
-    const allRecords = await getAllPlayRecords();
-    allRecords[key] = record;
-    localStorage.setItem(PLAY_RECORDS_KEY, JSON.stringify(allRecords));
-    window.dispatchEvent(
-      new CustomEvent('playRecordsUpdated', {
-        detail: allRecords,
-      })
-    );
-  } catch (err) {
-    console.error('保存播放记录失败:', err);
-    throw err;
+    getPlayRecordSync().flush(options);
+  } catch {
+    /* No authenticated owner to sync. */
   }
 }
 
-/**
- * 删除播放记录。
- * D1 存储模式下使用乐观更新：先更新缓存，再异步同步到数据库。
- */
 export async function deletePlayRecord(
   source: string,
   id: string
 ): Promise<void> {
+  if (typeof window === 'undefined') return;
   const key = generateStorageKey(source, id);
+  if (STORAGE_TYPE === 'localstorage') {
+    const records = readLocalPlayRecords();
+    delete records[key];
+    localStorage.setItem(PLAY_RECORDS_KEY, JSON.stringify(records));
+    publishPlayRecords(records);
+    return;
+  }
+  const owner = getAuthInfoFromBrowserCookie()?.username;
+  const client = getPlayRecordSync();
+  client.cancel(key);
+  const records = cacheManager.getCachedPlayRecords(owner) || {};
+  delete records[key];
+  cacheManager.cachePlayRecords(records, owner);
+  publishPlayRecords(client.records());
+  const response = await fetchRecordResponse(
+    `/api/playrecords?key=${encodeURIComponent(key)}`,
+    { method: 'DELETE' }
+  );
+  if (response.status !== 200) {
+    void client.refresh().catch(() => undefined);
+    throw new Error('删除观看记录失败，请重试');
+  }
+}
 
-  // D1 存储模式：乐观更新策略
-  if (STORAGE_TYPE !== 'localstorage') {
-    // 立即更新缓存
-    const cachedRecords = cacheManager.getCachedPlayRecords() || {};
-    delete cachedRecords[key];
-    cacheManager.cachePlayRecords(cachedRecords);
-
-    // 触发立即更新事件
-    window.dispatchEvent(
-      new CustomEvent('playRecordsUpdated', {
-        detail: cachedRecords,
-      })
-    );
-
-    // 异步同步到数据库
-    try {
-      const res = await fetch(
-        `/api/playrecords?key=${encodeURIComponent(key)}`,
-        {
-          method: 'DELETE',
-        }
-      );
-      if (!res.ok) throw new Error(`删除播放记录失败: ${res.status}`);
-    } catch (err) {
-      await handleDatabaseOperationFailure('playRecords', err);
-      throw err;
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    const owner = getAuthInfoFromBrowserCookie()?.username;
+    if (
+      STORAGE_TYPE === 'localstorage' &&
+      (event.key === PLAY_RECORDS_KEY || event.key === null)
+    ) {
+      try {
+        publishPlayRecords(readLocalPlayRecords());
+      } catch {
+        /* Ignore malformed external storage. */
+      }
+    } else if (
+      owner &&
+      (event.key === `${CACHE_PREFIX}${owner}` || event.key === null)
+    ) {
+      try {
+        publishPlayRecords(getPlayRecordSync().records());
+      } catch {
+        /* The account may have changed. */
+      }
     }
-    return;
-  }
-
-  // localstorage 模式
-  if (typeof window === 'undefined') {
-    console.warn('无法在服务端删除播放记录到 localStorage');
-    return;
-  }
-
-  try {
-    const allRecords = await getAllPlayRecords();
-    delete allRecords[key];
-    localStorage.setItem(PLAY_RECORDS_KEY, JSON.stringify(allRecords));
-    window.dispatchEvent(
-      new CustomEvent('playRecordsUpdated', {
-        detail: allRecords,
-      })
-    );
-  } catch (err) {
-    console.error('删除播放记录失败:', err);
-    throw err;
-  }
+  });
+  window.addEventListener('online', () => flushPlayRecordWrites());
 }
 
 /* ---------------- 搜索历史相关 API ---------------- */

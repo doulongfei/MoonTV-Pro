@@ -15,6 +15,7 @@ export const DEFAULT_PLAYBACK_PREFERENCES: PlaybackPreferences = {
 export const PLAYBACK_PREFERENCES_KEY = 'moontv:playback-preferences:v1';
 const PREFERENCES_EVENT = 'moontv:playback-preferences-changed';
 let fallbackPreferences = { ...DEFAULT_PLAYBACK_PREFERENCES };
+let hasUnpersistedPreferences = false;
 
 type PreferencesUpdate =
   | Partial<PlaybackPreferences>
@@ -32,6 +33,9 @@ export function getPlaybackPreferences(): PlaybackPreferences {
   if (typeof window === 'undefined') {
     return { ...DEFAULT_PLAYBACK_PREFERENCES };
   }
+  // A readable but full/readonly store still contains the older value. Keep
+  // subsequent page-local updates based on the user's latest in-memory choice.
+  if (hasUnpersistedPreferences) return { ...fallbackPreferences };
 
   try {
     // 旧开关的含义与播放偏好不同，不能迁移成画质偏好或继续改写播放清单。
@@ -59,11 +63,13 @@ export function savePlaybackPreferences(update: PreferencesUpdate) {
   fallbackPreferences = next;
 
   if (typeof window !== 'undefined') {
+    hasUnpersistedPreferences = true;
     try {
       window.localStorage.setItem(
         PLAYBACK_PREFERENCES_KEY,
         JSON.stringify(next)
       );
+      hasUnpersistedPreferences = false;
     } catch {
       // 设置保留在当前页面，不阻断播放。
     }
@@ -91,6 +97,8 @@ export function usePlaybackPreferences() {
     };
     const handleStorage = (event: StorageEvent) => {
       if (event.key === PLAYBACK_PREFERENCES_KEY || event.key === null) {
+        // An explicit update/reset in another tab becomes the new source of truth.
+        hasUnpersistedPreferences = false;
         setPreferenceState(getPlaybackPreferences());
       }
     };

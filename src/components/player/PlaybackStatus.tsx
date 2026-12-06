@@ -1,7 +1,12 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
+import type {
+  PlaybackHistoryConflict,
+  PlaybackHistoryState,
+  PlaybackPageTimings,
+} from '@/lib/player/playback-entry';
 import type { usePlaybackSession } from '@/hooks/usePlaybackSession';
 
 type Session = ReturnType<typeof usePlaybackSession>;
@@ -21,6 +26,16 @@ type Props = {
   notice: string;
   onDismissNotice: () => void;
   onRestart: () => void;
+  sessionKey?: string;
+  history?: PlaybackHistoryState;
+  onStartWithoutHistory?: () => void;
+  onConfirmHistory?: () => void;
+  onRetryHistory?: () => void;
+  historyConflict?: PlaybackHistoryConflict | null;
+  onServerHistory?: () => void;
+  onLocalHistory?: () => void;
+  timings?: PlaybackPageTimings;
+  buildVersion?: string;
 };
 
 const buttonClass =
@@ -54,18 +69,34 @@ export default function PlaybackStatus({
   notice,
   onDismissNotice,
   onRestart,
+  sessionKey = '',
+  history,
+  onStartWithoutHistory,
+  onConfirmHistory,
+  onRetryHistory,
+  historyConflict,
+  onServerHistory,
+  onLocalHistory,
+  timings,
+  buildVersion = process.env.NEXT_PUBLIC_BUILD_VERSION || 'development',
 }: Props) {
   const { status, state, metrics } = playback;
   const [showBuffering, setShowBuffering] = useState(false);
   const [showLoadingActions, setShowLoadingActions] = useState(false);
   const [copyMessage, setCopyMessage] = useState('');
   const [diagnosticText, setDiagnosticText] = useState('');
+  const currentSession = useRef(sessionKey);
+  currentSession.current = sessionKey;
+  useEffect(() => {
+    setCopyMessage('');
+    setDiagnosticText('');
+  }, [sessionKey]);
   useEffect(() => {
     setShowBuffering(false);
     if (status !== 'buffering') return;
     const timer = setTimeout(() => setShowBuffering(true), 500);
     return () => clearTimeout(timer);
-  }, [status]);
+  }, [status, sessionKey]);
   useEffect(() => {
     setShowLoadingActions(false);
     if (resolving || status !== 'loading') return;
@@ -73,11 +104,18 @@ export default function PlaybackStatus({
     // consuming the media session's recovery budget or restarting requests.
     const timer = setTimeout(() => setShowLoadingActions(true), 3000);
     return () => clearTimeout(timer);
-  }, [resolving, status]);
+  }, [resolving, status, sessionKey]);
+  const awaitingHistory =
+    history?.status === 'pending' ||
+    history?.status === 'error' ||
+    history?.status === 'conflict' ||
+    Boolean(history?.needsConfirmation);
   const failed = !resolving && (status === 'failed' || Boolean(initialError));
   const preparing = resolving || status === 'loading' || status === 'idle';
   const recovering = status === 'recovering';
-  const message = failed
+  const message = awaitingHistory
+    ? history?.message || '正在读取观看记录，确认续播位置…'
+    : failed
     ? initialError || state.error || '暂时无法继续播放，进度已保留'
     : resolving
     ? '正在获取播放地址…'
@@ -93,6 +131,7 @@ export default function PlaybackStatus({
     ? '正在加载所选位置…'
     : '';
   const allowActions =
+    !awaitingHistory &&
     !resolving &&
     (failed ||
       recovering ||
@@ -122,10 +161,89 @@ export default function PlaybackStatus({
             >
               {message}
             </p>
-            {failed && (
+            {failed && !awaitingHistory && (
               <p className='mt-2 text-sm text-gray-300'>
                 当前影片、集数和已保存进度将保留。
               </p>
+            )}
+            {awaitingHistory && (
+              <div className='mt-4 flex flex-wrap justify-center gap-2'>
+                {history?.status === 'conflict' && historyConflict && (
+                  <div className='mb-2 w-full space-y-3 text-left text-sm'>
+                    <div className='rounded-lg bg-white/10 p-3'>
+                      <p>服务器记录：{historyConflict.server.summary}</p>
+                      {historyConflict.server.warning && (
+                        <p className='mt-1 text-amber-200'>
+                          {historyConflict.server.warning}
+                        </p>
+                      )}
+                      {onServerHistory && (
+                        <button
+                          type='button'
+                          className={`${buttonClass} mt-2 bg-green-600`}
+                          onClick={onServerHistory}
+                        >
+                          按服务器记录继续
+                        </button>
+                      )}
+                    </div>
+                    <div className='rounded-lg bg-white/10 p-3'>
+                      <p>本机未同步记录：{historyConflict.local.summary}</p>
+                      {historyConflict.local.warning && (
+                        <p className='mt-1 text-amber-200'>
+                          {historyConflict.local.warning}
+                        </p>
+                      )}
+                      {onLocalHistory && (
+                        <button
+                          type='button'
+                          className={`${buttonClass} mt-2 bg-white/15`}
+                          onClick={onLocalHistory}
+                        >
+                          按本机位置继续
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+                {onConfirmHistory && (
+                  <button
+                    type='button'
+                    className={`${buttonClass} bg-green-600`}
+                    onClick={onConfirmHistory}
+                  >
+                    按记录位置继续
+                  </button>
+                )}
+                {onStartWithoutHistory &&
+                  (history?.status !== 'pending' || history.delayed) && (
+                    <button
+                      type='button'
+                      className={`${buttonClass} bg-white/15`}
+                      onClick={onStartWithoutHistory}
+                    >
+                      从本集开头播放
+                    </button>
+                  )}
+                {(history?.status === 'error' ||
+                  history?.status === 'conflict') &&
+                  onRetryHistory && (
+                    <button
+                      type='button'
+                      className={`${buttonClass} bg-white/15`}
+                      onClick={onRetryHistory}
+                    >
+                      重新读取观看记录
+                    </button>
+                  )}
+                <button
+                  type='button'
+                  className={`${buttonClass} underline`}
+                  onClick={onSources}
+                >
+                  选择其他线路
+                </button>
+              </div>
             )}
             {onCancelPreparation && (
               <button
@@ -185,7 +303,7 @@ export default function PlaybackStatus({
           </div>
         </div>
       )}
-      {status === 'paused' && !failed && !resolving && (
+      {status === 'paused' && !failed && !resolving && !awaitingHistory && (
         <div className='absolute inset-0 flex items-center justify-center'>
           <button
             type='button'
@@ -234,6 +352,22 @@ export default function PlaybackStatus({
             </button>
           </div>
           <dl className='grid grid-cols-2 gap-x-3 gap-y-2'>
+            <dt>构建版本</dt>
+            <dd className='break-all'>{buildVersion}</dd>
+            {timings && (
+              <>
+                <dt>页面进入至首次就绪</dt>
+                <dd>{value(timings.entryToReadyMs, ' 秒', 1000)}</dd>
+                <dt>本次操作至就绪</dt>
+                <dd>{value(timings.operationToReadyMs, ' 秒', 1000)}</dd>
+                <dt>播放详情请求</dt>
+                <dd>{value(timings.detailMs, ' 秒', 1000)}</dd>
+                <dt>观看记录读取</dt>
+                <dd>{value(timings.historyMs, ' 秒', 1000)}</dd>
+                <dt>播放器组件加载</dt>
+                <dd>{value(timings.playerModuleMs, ' 秒', 1000)}</dd>
+              </>
+            )}
             <dt>当前加载阶段</dt>
             <dd>{loadStageLabels[metrics.loadStage]}</dd>
             <dt>当前／最近分片已接收</dt>
@@ -306,13 +440,28 @@ export default function PlaybackStatus({
             type='button'
             className={`${buttonClass} mt-3 bg-white/10`}
             onClick={async () => {
+              const requestedSession = sessionKey;
+              let exported: Record<string, unknown>;
               try {
-                const copied = await playback.copyDiagnostics();
-                if (!copied) throw new Error('Clipboard unavailable');
+                exported = JSON.parse(playback.exportDiagnostics());
+              } catch {
+                exported = { mediaDiagnostics: playback.exportDiagnostics() };
+              }
+              const text = JSON.stringify(
+                { ...exported, buildVersion, pageTimings: timings || null },
+                null,
+                2
+              );
+              try {
+                if (!navigator.clipboard?.writeText)
+                  throw new Error('Clipboard unavailable');
+                await navigator.clipboard.writeText(text);
+                if (currentSession.current !== requestedSession) return;
                 setCopyMessage('诊断已复制');
                 setDiagnosticText('');
               } catch {
-                setDiagnosticText(playback.exportDiagnostics());
+                if (currentSession.current !== requestedSession) return;
+                setDiagnosticText(text);
                 setCopyMessage('无法自动复制，请选择下方文本复制');
               }
             }}

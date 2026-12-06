@@ -1,12 +1,14 @@
 import { beforeEach, describe, expect, it } from '@jest/globals';
 
-import type { SearchResult } from '@/lib/types';
+import type { PlayRecord, SearchResult } from '@/lib/types';
 
 import {
+  episodeIdentityKey,
   getEpisodeUrl,
   recordSuccessfulSource,
   resolveEpisodeIndex,
   resolveEpisodeMatch,
+  resolveResumeEpisode,
   selectInitialSource,
   SOURCE_SUCCESS_TTL_MS,
   sourceKey,
@@ -145,5 +147,77 @@ describe('source selection without background probes', () => {
 
   it('does not collide source IDs containing separators', () => {
     expect(sourceKey('a-b', 'c')).not.toBe(sourceKey('a', 'b-c'));
+  });
+
+  it('keeps the requested episode available on another source when the current source has lost it', () => {
+    const current = {
+      episodes: ['a1', 'a2'],
+      episode_titles: ['第1集', '第2集'],
+    };
+    const target = {
+      episodes: ['b3', 'b1'],
+      episode_titles: ['EP03', '第1集'],
+    };
+    expect(resolveEpisodeMatch(current, target, 2, '第3集')).toEqual({
+      index: 0,
+      exact: true,
+      reason: 'title',
+    });
+    expect(
+      resolveEpisodeMatch(current, { episodes: ['b1', 'b2', 'b3'] }, 2)
+    ).toEqual({
+      index: 2,
+      exact: false,
+      reason: 'position',
+    });
+  });
+
+  it('resumes a stable episode identity after reordering and requires confirmation for legacy indices', () => {
+    const detail = {
+      ...source('a', ['third', 'first', 'second']),
+      episode_titles: ['EP03', '第1集', '第2集'],
+    };
+    const saved: PlayRecord = {
+      title: detail.title,
+      source_name: detail.source_name,
+      year: detail.year,
+      cover: '',
+      index: 3,
+      total_episodes: 3,
+      play_time: 120,
+      total_time: 1200,
+      save_time: 1,
+      search_title: '',
+      episode_title: '第03集',
+      episode_key: episodeIdentityKey('第03集') || undefined,
+      episode_identity_version: 1,
+    };
+    expect(resolveResumeEpisode(saved, detail)).toEqual({
+      index: 0,
+      confirmed: true,
+      reason: 'identity',
+    });
+    expect(
+      resolveResumeEpisode(
+        { ...saved, episode_title: undefined, episode_key: undefined },
+        detail
+      )
+    ).toEqual({
+      index: 2,
+      confirmed: false,
+      reason: 'legacy-position',
+    });
+    expect(
+      resolveResumeEpisode(saved, {
+        ...detail,
+        episode_titles: ['第1集', '第2集'],
+      }).index
+    ).toBeNull();
+    expect(
+      resolveResumeEpisode(
+        { ...saved, play_source: 'cut-a' },
+        { ...detail, play_source: 'cut-b' }
+      ).reason
+    ).toBe('version');
   });
 });

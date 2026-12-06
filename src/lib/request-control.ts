@@ -14,6 +14,35 @@ export function throwIfAborted(signal?: AbortSignal): void {
   }
 }
 
+/** Bound APIs that cannot accept AbortSignal (for example a Redis SDK read).
+ * The late result is consumed but can no longer update the caller's state.
+ */
+export function awaitWithSignal<T>(
+  pending: Promise<T>,
+  signal?: AbortSignal
+): Promise<T> {
+  if (!signal) return pending;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason || abortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    pending.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) onAbort();
+        else resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      }
+    );
+    if (signal.aborted) {
+      signal.removeEventListener('abort', onAbort);
+      onAbort();
+    }
+  });
+}
+
 /** Owns both its deadline and parent listener; dispose on every completion path. */
 export function createRequestScope(parent?: AbortSignal, timeoutMs?: number) {
   const controller = new AbortController();

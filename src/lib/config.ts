@@ -3,7 +3,13 @@
 import { getStorage } from '@/lib/db';
 
 import { AdminConfig } from './admin.types';
+import {
+  awaitWithSignal,
+  createRequestScope,
+  throwIfAborted,
+} from './request-control';
 import runtimeConfig from './runtime';
+import { SearchRequestCache } from './search-cache';
 
 export interface ApiSite {
   key: string;
@@ -49,12 +55,16 @@ let memoryCache: { data: AdminConfig | null; timestamp: number } = {
   timestamp: 0,
 };
 const CACHE_TTL = 60 * 1000;
+const CONFIG_DEADLINE_MS = 6000;
+const configRequests = new SearchRequestCache<AdminConfig>(1);
 
 export function invalidateConfigCache() {
   memoryCache = { data: null, timestamp: 0 };
+  configRequests.invalidate('configuration');
 }
 
-async function initConfig() {
+async function initConfig(signal: AbortSignal) {
+  throwIfAborted(signal);
   if (cachedConfig) {
     return;
   }
@@ -82,15 +92,24 @@ async function initConfig() {
       // 尝试从数据库获取管理员配置
       let adminConfig: AdminConfig | null = null;
       if (storage && typeof (storage as any).getAdminConfig === 'function') {
-        adminConfig = await (storage as any).getAdminConfig();
+        adminConfig = await awaitWithSignal(
+          (storage as any).getAdminConfig(),
+          signal
+        );
+        throwIfAborted(signal);
       }
 
       // 获取所有用户名，用于补全 Users
       let userNames: string[] = [];
       if (storage && typeof (storage as any).getAllUsers === 'function') {
         try {
-          userNames = await (storage as any).getAllUsers();
+          userNames = await awaitWithSignal(
+            (storage as any).getAllUsers(),
+            signal
+          );
+          throwIfAborted(signal);
         } catch (e) {
+          throwIfAborted(signal);
           console.error('获取用户列表失败:', e);
         }
       }
@@ -101,7 +120,7 @@ async function initConfig() {
       if (adminConfig) {
         // 补全 SourceConfig
         const existed = new Set(
-          (adminConfig.SourceConfig || []).map((s) => s.key),
+          (adminConfig.SourceConfig || []).map((s) => s.key)
         );
         apiSiteEntries.forEach(([key, site]) => {
           if (!existed.has(key)) {
@@ -125,7 +144,7 @@ async function initConfig() {
         });
 
         const existedUsers = new Set(
-          (adminConfig.UserConfig.Users || []).map((u) => u.username),
+          (adminConfig.UserConfig.Users || []).map((u) => u.username)
         );
         userNames.forEach((uname) => {
           if (!existedUsers.has(uname)) {
@@ -139,7 +158,7 @@ async function initConfig() {
         const ownerUser = process.env.USERNAME;
         if (ownerUser) {
           adminConfig!.UserConfig.Users = adminConfig!.UserConfig.Users.filter(
-            (u) => u.username !== ownerUser,
+            (u) => u.username !== ownerUser
           );
           adminConfig!.UserConfig.Users.unshift({
             username: ownerUser,
@@ -188,14 +207,21 @@ async function initConfig() {
       }
 
       // 写回数据库（更新/创建）
+      throwIfAborted(signal);
       if (storage && typeof (storage as any).setAdminConfig === 'function') {
-        await (storage as any).setAdminConfig(adminConfig);
+        await awaitWithSignal(
+          (storage as any).setAdminConfig(adminConfig),
+          signal
+        );
       }
 
       // 更新缓存
+      throwIfAborted(signal);
       cachedConfig = adminConfig;
     } catch (err) {
+      throwIfAborted(signal);
       console.error('加载管理员配置失败:', err);
+      throw err;
     }
   } else {
     // 本地存储直接使用文件配置
@@ -227,10 +253,12 @@ async function initConfig() {
   }
 }
 
-export async function getConfig(): Promise<AdminConfig> {
+async function loadConfig(signal: AbortSignal): Promise<AdminConfig> {
+  throwIfAborted(signal);
   const storageType = process.env.NEXT_PUBLIC_STORAGE_TYPE || 'localstorage';
   if (process.env.DOCKER_ENV === 'true' || storageType === 'localstorage') {
-    await initConfig();
+    await initConfig(signal);
+    throwIfAborted(signal);
     return cachedConfig;
   }
 
@@ -243,8 +271,12 @@ export async function getConfig(): Promise<AdminConfig> {
   const storage = getStorage();
   let adminConfig: AdminConfig | null = null;
   if (storage && typeof (storage as any).getAdminConfig === 'function') {
-    adminConfig = await (storage as any).getAdminConfig();
+    adminConfig = await awaitWithSignal(
+      (storage as any).getAdminConfig(),
+      signal
+    );
   }
+  throwIfAborted(signal);
   if (adminConfig) {
     // 只在数据库中没有值时才使用环境变量作为默认值
     if (!adminConfig.SiteConfig.SiteName) {
@@ -296,6 +328,7 @@ export async function getConfig(): Promise<AdminConfig> {
         source.from = 'custom';
       }
     });
+    throwIfAborted(signal);
     cachedConfig = adminConfig;
 
     // 更新内存缓存
@@ -305,9 +338,30 @@ export async function getConfig(): Promise<AdminConfig> {
     };
   } else {
     // DB 无配置，执行一次初始化
-    await initConfig();
+    await initConfig(signal);
   }
+  throwIfAborted(signal);
   return cachedConfig;
+}
+
+/** Coalesce cold reads; every consumer can cancel without cancelling its peers.
+ * A separate total deadline also bounds Redis SDKs without AbortSignal support.
+ */
+export function getConfig(signal?: AbortSignal): Promise<AdminConfig> {
+  return configRequests.get(
+    'configuration',
+    async (sharedSignal) => {
+      const scope = createRequestScope(sharedSignal, CONFIG_DEADLINE_MS);
+      try {
+        const result = await loadConfig(scope.signal);
+        throwIfAborted(scope.signal);
+        return result;
+      } finally {
+        scope.dispose();
+      }
+    },
+    { signal, ttl: () => 0 }
+  );
 }
 
 export async function resetConfig() {
@@ -389,7 +443,7 @@ export async function resetConfig() {
   cachedConfig.SourceConfig = adminConfig.SourceConfig;
 
   // 清除内存缓存，强制下次读取最新
-  memoryCache = { data: null, timestamp: 0 };
+  invalidateConfigCache();
 }
 
 export async function getCacheTime(): Promise<number> {
@@ -397,12 +451,17 @@ export async function getCacheTime(): Promise<number> {
   return config.SiteConfig.SiteInterfaceCacheTime || 7200;
 }
 
-export async function getAvailableApiSites(): Promise<ApiSite[]> {
-  const config = await getConfig();
+export function availableApiSites(config: AdminConfig): ApiSite[] {
   return config.SourceConfig.filter((s) => !s.disabled).map((s) => ({
     key: s.key,
     name: s.name,
     api: s.api,
     detail: s.detail,
   }));
+}
+
+export async function getAvailableApiSites(
+  signal?: AbortSignal
+): Promise<ApiSite[]> {
+  return availableApiSites(await getConfig(signal));
 }

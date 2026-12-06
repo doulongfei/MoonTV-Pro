@@ -41,7 +41,8 @@ function qualityLabel(width: number, height: number) {
 }
 
 /**
- * 用户主动检测一个候选的本集片段。结果只是这一次加载的观测，不能证明持续流畅。
+ * 用户主动检测一个候选的本集视频片段。成功表示视频轨已解析并进入缓冲，
+ * 不等于目标首帧已经显示，也不能证明持续流畅。
  * 不发送 HEAD，不修改清单；取消、超时、失败和成功都会销毁播放器并中止下载。
  */
 export function probePlaybackUrl(
@@ -54,9 +55,6 @@ export function probePlaybackUrl(
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined = undefined;
     let manifestLoadMs: number | null = null;
-    let throughputBytesPerSecond: number | null = null;
-    let segmentDownloadMs: number | null = null;
-    let segmentDurationSeconds: number | null = null;
 
     const finish = (error?: SourceProbeError, result?: SourceProbeResult) => {
       if (settled) return;
@@ -107,7 +105,7 @@ export function probePlaybackUrl(
         finish(
           new SourceProbeError(
             'timeout',
-            '检测超时：本集片段未在限定时间内加载'
+            '检测超时：限定时间内未确认视频片段，仍可直接尝试播放'
           )
         ),
       timeoutMs
@@ -152,24 +150,38 @@ export function probePlaybackUrl(
             Number.isFinite(duration) && duration >= 0 ? duration : null;
         });
 
-        hls.on(HlsConstructor.Events.FRAG_LOADED, (_event, data) => {
-          if (data.frag.sn === 'initSegment' || segmentDownloadMs !== null)
+        hls.on(HlsConstructor.Events.FRAG_BUFFERED, (_event, data) => {
+          if (
+            settled ||
+            data.frag.type !== 'main' ||
+            data.frag.sn === 'initSegment'
+          )
+            return;
+          const streams = data.frag.elementaryStreams;
+          const videoStream = streams?.video || streams?.audiovideo;
+          // Alternate audio (and audio-only main tracks) must not report a
+          // successful video probe merely because their small fragment arrived.
+          if (
+            !videoStream ||
+            !Number.isFinite(videoStream.startPTS) ||
+            !Number.isFinite(videoStream.endPTS) ||
+            videoStream.endPTS <= videoStream.startPTS
+          )
             return;
           const duration =
             data.frag.stats.loading.end - data.frag.stats.loading.start;
           const bytes = data.frag.stats.loaded;
-          segmentDownloadMs =
-            Number.isFinite(duration) && duration > 0 ? duration : null;
-          segmentDurationSeconds =
-            data.frag.duration > 0 ? data.frag.duration : null;
-          throughputBytesPerSecond =
-            segmentDownloadMs && bytes > 0
-              ? (bytes * 1000) / segmentDownloadMs
+          if (
+            !Number.isFinite(duration) ||
+            duration <= 0 ||
+            !Number.isFinite(bytes) ||
+            bytes <= 0
+          )
+            return;
+          const segmentDurationSeconds =
+            Number.isFinite(data.frag.duration) && data.frag.duration > 0
+              ? data.frag.duration
               : null;
-        });
-
-        hls.on(HlsConstructor.Events.FRAG_BUFFERED, (_event, data) => {
-          if (data.frag.sn === 'initSegment') return;
           const level = hls?.levels[data.frag.level];
           finish(undefined, {
             checkedAt: Date.now(),
@@ -178,8 +190,8 @@ export function probePlaybackUrl(
               video?.videoHeight || level?.height || 0
             ),
             manifestLoadMs,
-            throughputBytesPerSecond,
-            segmentDownloadMs,
+            throughputBytesPerSecond: (bytes * 1000) / duration,
+            segmentDownloadMs: duration,
             segmentDurationSeconds,
           });
         });

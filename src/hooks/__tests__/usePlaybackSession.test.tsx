@@ -132,12 +132,12 @@ function createVideo(frameCallbacks = true) {
     dispatch('loadeddata');
     dispatch('canplay');
   };
-  const frame = (time: number) => {
+  const frame = (time: number, presentedMediaTime = time) => {
     video.currentTime = time;
     const entry = callbacks.entries().next().value;
     if (entry) {
       callbacks.delete(entry[0]);
-      entry[1](performance.now(), { mediaTime: time });
+      entry[1](performance.now(), { mediaTime: presentedMediaTime });
     }
   };
   return { video, media, loaded, frame, dispatch, callbacks };
@@ -629,6 +629,295 @@ describe('usePlaybackSession lifecycle', () => {
     act(() => hls.emit(Hls.Events.MEDIA_ATTACHED));
     expect(hls.loadSource).toHaveBeenCalledTimes(1);
   });
+
+  it('re-requests an initially failed manifest once instead of resuming absent levels', () => {
+    const media = createVideo();
+    const onFailure = jest.fn();
+    const { result } = renderHook(() =>
+      usePlaybackSession({ preference: 'smooth' })
+    );
+    act(() =>
+      result.current.attach(media.video, 'https://video.example/a.m3u8', {
+        onFailure,
+      })
+    );
+    const hls = fakeHls.instances[0];
+    const manifestError = {
+      ...transientError(),
+      details: Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT,
+    };
+    act(() => {
+      hls.emit(Hls.Events.ERROR, manifestError);
+      hls.emit(Hls.Events.ERROR, manifestError);
+    });
+    expect(hls.loadSource).toHaveBeenCalledTimes(2);
+    expect(hls.startLoad).not.toHaveBeenCalled();
+    act(() => jest.advanceTimersByTime(20000));
+    expect(hls.loadSource).toHaveBeenCalledTimes(2);
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe('failed');
+  });
+
+  it('bounds a seek with a downloaded target but no picture after an earlier success', () => {
+    const media = createVideo();
+    const onReady = jest.fn();
+    const onFailure = jest.fn();
+    const { result } = renderHook(() =>
+      usePlaybackSession({ preference: 'smooth' })
+    );
+    act(() => {
+      result.current.attach(media.video, 'https://video.example/a.m3u8', {
+        onReady,
+        onFailure,
+      });
+      media.loaded();
+      media.frame(0.1);
+      media.video.currentTime = 30;
+      media.media.seeking = true;
+      media.dispatch('seeking');
+      media.media.ranges = [];
+      jest.advanceTimersByTime(1000);
+      fakeHls.instances[0].emit(Hls.Events.FRAG_LOADED, {
+        frag: {
+          type: 'main',
+          sn: 3,
+          duration: 10,
+          stats: {
+            loaded: 1000000,
+            loading: { start: 0, first: 100, end: 1000 },
+          },
+        },
+      });
+      media.media.seeking = false;
+      media.dispatch('seeked');
+      jest.advanceTimersByTime(29999);
+    });
+    expect(result.current.status).toBe('seeking');
+    expect(result.current.state.ready).toBe(true);
+    expect(fakeHls.instances[0].recoverMediaError).not.toHaveBeenCalled();
+    act(() => jest.advanceTimersByTime(1));
+    expect(fakeHls.instances[0].recoverMediaError).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe('recovering');
+    act(() => jest.advanceTimersByTime(20000));
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe('failed');
+    expect(onReady).toHaveBeenCalledTimes(1);
+    expect(result.current.metrics.rebufferCount).toBe(0);
+  });
+
+  it('ignores an old presented frame after seeking backwards without poisoning progress', () => {
+    const media = createVideo();
+    const onReady = jest.fn();
+    const { result } = renderHook(() =>
+      usePlaybackSession({ preference: 'smooth' })
+    );
+    act(() => {
+      result.current.attach(media.video, 'https://video.example/a.m3u8', {
+        startTime: 80,
+        onReady,
+      });
+      media.loaded();
+      media.frame(80.1);
+      media.video.currentTime = 10;
+      media.media.seeking = true;
+      media.dispatch('seeking');
+      media.media.seeking = false;
+      media.dispatch('seeked');
+      media.frame(10, 80.1);
+    });
+    expect(result.current.status).toBe('seeking');
+    expect(onReady).toHaveBeenCalledTimes(1);
+    act(() => media.frame(10.1));
+    expect(result.current.status).toBe('playing');
+    act(() => media.frame(10.2));
+    expect(result.current.status).toBe('playing');
+    expect(onReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a seek alive while target bytes progress and does not treat its wait as healthy playback', () => {
+    const media = createVideo();
+    const onFailure = jest.fn();
+    const { result } = renderHook(() =>
+      usePlaybackSession({ preference: 'smooth' })
+    );
+    act(() => {
+      result.current.attach(media.video, 'https://video.example/a.m3u8', {
+        onFailure,
+      });
+      media.loaded();
+      media.frame(0.1);
+      fakeHls.instances[0].emit(Hls.Events.ERROR, transientError());
+      jest.advanceTimersByTime(1000);
+      media.frame(0.2);
+      jest.advanceTimersByTime(500);
+      media.video.currentTime = 30;
+      media.media.seeking = true;
+      media.dispatch('seeking');
+    });
+    const frag = {
+      type: 'main',
+      sn: 3,
+      duration: 10,
+      stats: {
+        loaded: 0,
+        aborted: false,
+        loading: { start: 1500, first: 2000, end: 0 },
+      },
+    };
+    act(() => fakeHls.instances[0].emit(Hls.Events.FRAG_LOADING, { frag }));
+    for (let second = 0; second < 35; second += 1) {
+      act(() => {
+        frag.stats.loaded += 1000;
+        jest.advanceTimersByTime(1000);
+      });
+    }
+    expect(onFailure).not.toHaveBeenCalled();
+    expect(result.current.metrics.faultElapsedMs).toBe(1000);
+    act(() => {
+      frag.stats.loading.end = performance.now();
+      fakeHls.instances[0].emit(Hls.Events.FRAG_LOADED, { frag });
+      media.media.seeking = false;
+      media.dispatch('seeked');
+      media.frame(30.1);
+      jest.advanceTimersByTime(500);
+    });
+    expect(result.current.status).toBe('playing');
+    expect(result.current.metrics.recoveryAttempts).toBe(1);
+    for (let second = 1; second <= 30; second += 1) {
+      act(() => {
+        jest.advanceTimersByTime(1000);
+        media.frame(30.1 + second);
+      });
+    }
+    act(() => jest.advanceTimersByTime(500));
+    expect(result.current.metrics.recoveryAttempts).toBe(0);
+    expect(onFailure).not.toHaveBeenCalled();
+  });
+
+  it('bounds a quiet recovery target after progress paused its initial fault clock', () => {
+    const media = createVideo();
+    media.media.ranges = [];
+    const onFailure = jest.fn();
+    const { result } = renderHook(() =>
+      usePlaybackSession({ preference: 'smooth' })
+    );
+    act(() => {
+      result.current.attach(media.video, 'https://video.example/a.m3u8', {
+        onFailure,
+      });
+      media.loaded();
+      media.frame(0.1);
+      fakeHls.instances[0].emit(Hls.Events.ERROR, transientError());
+      jest.advanceTimersByTime(1000);
+      fakeHls.instances[0].emit(Hls.Events.KEY_LOADED);
+      jest.advanceTimersByTime(30000);
+    });
+    expect(onFailure).not.toHaveBeenCalled();
+    expect(fakeHls.instances[0].startLoad).toHaveBeenCalledTimes(1);
+    act(() => jest.advanceTimersByTime(19000));
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe('failed');
+    expect(fakeHls.instances[0].startLoad).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not charge a paused prefetch stall before the target frame is available', () => {
+    const media = createVideo();
+    const onFailure = jest.fn();
+    const { result } = renderHook(() =>
+      usePlaybackSession({ preference: 'smooth' })
+    );
+    act(() => {
+      result.current.attach(media.video, 'https://video.example/a.m3u8', {
+        onFailure,
+      });
+      media.loaded();
+      media.video.pause();
+      fakeHls.instances[0].emit(Hls.Events.FRAG_LOADING, {
+        frag: {
+          type: 'main',
+          sn: 1,
+          duration: 10,
+          stats: {
+            loaded: 1000,
+            aborted: false,
+            loading: { start: 0, first: 100, end: 0 },
+          },
+        },
+      });
+      jest.advanceTimersByTime(60000);
+    });
+    expect(result.current.status).toBe('paused');
+    expect(result.current.getPlaybackIntent()?.paused).toBe(true);
+    expect(result.current.metrics.faultElapsedMs).toBe(0);
+    expect(result.current.metrics.recoveryAttempts).toBe(0);
+    expect(onFailure).not.toHaveBeenCalled();
+    act(() => {
+      media.video.play();
+      media.frame(0.1);
+    });
+    expect(result.current.status).toBe('playing');
+  });
+
+  it('defers a fatal prefetch failure until playback resumes and then recovers once', () => {
+    const media = createVideo();
+    const onFailure = jest.fn();
+    const { result } = renderHook(() =>
+      usePlaybackSession({ preference: 'smooth' })
+    );
+    act(() => {
+      result.current.attach(media.video, 'https://video.example/a.m3u8', {
+        onFailure,
+      });
+      media.loaded();
+      media.video.pause();
+      fakeHls.instances[0].emit(Hls.Events.ERROR, transientError());
+      jest.advanceTimersByTime(60000);
+    });
+    expect(result.current.status).toBe('paused');
+    expect(result.current.metrics.faultElapsedMs).toBe(0);
+    expect(fakeHls.instances[0].startLoad).not.toHaveBeenCalled();
+    expect(onFailure).not.toHaveBeenCalled();
+    act(() => {
+      media.video.play();
+      media.frame(0.1);
+      jest.advanceTimersByTime(500);
+    });
+    expect(fakeHls.instances[0].startLoad).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe('playing');
+    expect(result.current.metrics.recoveryAttempts).toBe(1);
+  });
+
+  it.each(['native', 'hls'])(
+    'exposes a paused %s MediaError for retry when play cannot emit an event',
+    (engine) => {
+      fakeHls.isSupported.mockReturnValue(engine === 'hls');
+      const media = createVideo();
+      const onFailure = jest.fn();
+      const { result } = renderHook(() =>
+        usePlaybackSession({ preference: 'smooth' })
+      );
+      act(() => {
+        result.current.attach(media.video, 'https://video.example/a.m3u8', {
+          onFailure,
+        });
+        media.loaded();
+        media.video.pause();
+        Object.defineProperty(media.video, 'error', { value: { code: 3 } });
+        if (engine === 'hls')
+          fakeHls.instances[0].emit(Hls.Events.ERROR, {
+            ...transientError(),
+            type: Hls.ErrorTypes.MEDIA_ERROR,
+            details: Hls.ErrorDetails.BUFFER_APPEND_ERROR,
+          });
+        else media.dispatch('error');
+      });
+      expect(result.current.status).toBe('failed');
+      expect(result.current.getPlaybackIntent()?.paused).toBe(true);
+      expect(result.current.metrics.faultElapsedMs).toBe(0);
+      expect(result.current.metrics.recoveryAttempts).toBe(0);
+      expect(onFailure).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('excludes startup, pause and seek from rebuffer counts', () => {
     const media = createVideo();

@@ -1,93 +1,108 @@
-import { getAvailableApiSites, getConfig } from '@/lib/config';
-import { createRequestScope } from '@/lib/request-control';
+import { availableApiSites, getConfig } from '@/lib/config';
+import { createRequestScope, throwIfAborted } from '@/lib/request-control';
 import { searchSources, sourceCacheScope } from '@/lib/search-service';
+import {
+  completeSearch,
+  SEARCH_DEADLINE_MS,
+  SearchCompletion,
+} from '@/lib/search-types';
 
 export const runtime = 'edge';
 
-/** Each completed page is emitted immediately; cancellation propagates to upstream work. */
+const headers = {
+  'Content-Type': 'text/event-stream; charset=utf-8',
+  'Cache-Control': 'private, no-store, no-transform',
+};
+
+/** The budget starts before configuration, then includes every source and page. */
 export async function GET(request: Request) {
   const query = new URL(request.url).searchParams.get('q')?.trim() || '';
   if (!query || query.length > 200)
-    return new Response('Invalid query', { status: 400 });
+    return new Response('Invalid query', { status: 400, headers });
 
-  const config = await getConfig();
-  const sites = await getAvailableApiSites();
-  const encoder = new TextEncoder();
-  const scope = createRequestScope(request.signal, 12000);
-  let closed = false;
-  let removeAbortListener = () => undefined as void;
+  const scope = createRequestScope(request.signal, SEARCH_DEADLINE_MS);
+  try {
+    const config = await getConfig(scope.signal);
+    throwIfAborted(scope.signal);
+    const sites = availableApiSites(config);
+    const encoder = new TextEncoder();
+    let closed = false;
 
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      const finish = (partial: boolean) => {
-        if (closed) return;
-        closed = true;
-        removeAbortListener();
-        scope.dispose();
-        try {
-          if (!request.signal.aborted) {
-            controller.enqueue(
-              encoder.encode(
-                `event: end\ndata: ${JSON.stringify({ partial })}\n\n`
-              )
-            );
-          }
-          controller.close();
-        } catch {
-          scope.abort();
-        }
-      };
-      const onAbort = () => finish(true);
-      scope.signal.addEventListener('abort', onAbort, { once: true });
-      removeAbortListener = () =>
-        scope.signal.removeEventListener('abort', onAbort);
-      if (scope.signal.aborted) {
-        finish(true);
-        return;
-      }
-
-      void searchSources(sites, query, {
-        signal: scope.signal,
-        concurrency: config.SiteConfig.SearchConcurrencyLimit,
-        maxPages: config.SiteConfig.SearchDownstreamMaxPage,
-        cacheScope: sourceCacheScope(sites),
-        onResults: (site, results, page) => {
-          if (closed || scope.signal.aborted) return;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const finish = (completion: SearchCompletion) => {
+          if (closed) return;
+          closed = true;
+          scope.dispose();
           try {
-            controller.enqueue(
-              encoder.encode(
-                `data: ${JSON.stringify({
-                  source: site.name,
-                  results,
-                  page,
-                })}\n\n`
-              )
-            );
+            if (!request.signal.aborted) {
+              controller.enqueue(
+                encoder.encode(
+                  `event: end\ndata: ${JSON.stringify(completion)}\n\n`
+                )
+              );
+            }
+            controller.close();
           } catch {
-            closed = true;
-            removeAbortListener();
             scope.abort();
-            scope.dispose();
           }
-        },
-      }).then(
-        () => finish(scope.signal.aborted),
-        () => finish(true)
-      );
-    },
-    cancel() {
-      closed = true;
-      removeAbortListener();
-      scope.abort();
-      scope.dispose();
-    },
-  });
+        };
 
-  return new Response(stream, {
-    headers: {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      // Only scoped server-side metadata is shared, never an authenticated response stream.
-      'Cache-Control': 'private, no-store, no-transform',
-    },
-  });
+        void searchSources(sites, query, {
+          signal: scope.signal,
+          concurrency: config.SiteConfig.SearchConcurrencyLimit,
+          maxPages: config.SiteConfig.SearchDownstreamMaxPage,
+          cacheScope: sourceCacheScope(sites),
+          onResults: (site, results, page) => {
+            if (closed || scope.signal.aborted) return;
+            try {
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    source: site.name,
+                    results,
+                    page,
+                  })}\n\n`
+                )
+              );
+            } catch {
+              closed = true;
+              scope.abort();
+              scope.dispose();
+            }
+          },
+        }).then(
+          (summary) => finish(completeSearch(summary)),
+          () => finish({ partial: true, outcome: 'unavailable' })
+        );
+      },
+      cancel() {
+        closed = true;
+        scope.abort();
+        scope.dispose();
+      },
+    });
+
+    return new Response(stream, { headers });
+  } catch (error) {
+    scope.dispose();
+    return new Response(
+      JSON.stringify({
+        error: '搜索准备失败，请稍后重试',
+        partial: true,
+        outcome: 'unavailable',
+      }),
+      {
+        status: request.signal.aborted
+          ? 499
+          : (error as Error).name === 'TimeoutError'
+          ? 504
+          : 503,
+        headers: {
+          'Cache-Control': 'private, no-store',
+          'Content-Type': 'application/json',
+        },
+      }
+    );
+  }
 }

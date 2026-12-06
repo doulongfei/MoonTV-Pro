@@ -1,14 +1,26 @@
-import { beforeEach, describe, expect, it } from '@jest/globals';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+} from '@jest/globals';
 import { act, renderHook } from '@testing-library/react';
 
 import {
   getPlaybackPreferences,
   PLAYBACK_PREFERENCES_KEY,
+  savePlaybackPreferences,
   usePlaybackPreferences,
 } from '../preferences';
 
 describe('playback preferences', () => {
   beforeEach(() => window.localStorage.clear());
+  afterEach(() => {
+    jest.restoreAllMocks();
+    act(() => savePlaybackPreferences({ mode: 'smooth', diagnostics: false }));
+  });
 
   it('starts in smooth mode with diagnostics collapsed and removes obsolete flags', () => {
     window.localStorage.setItem('enableOptimization', 'false');
@@ -74,5 +86,29 @@ describe('playback preferences', () => {
       mode: 'smooth',
       diagnostics: false,
     });
+  });
+
+  it('keeps failed writes in memory across reads and subsequent partial updates', () => {
+    const first = renderHook(() => usePlaybackPreferences());
+    const second = renderHook(() => usePlaybackPreferences());
+    const write = jest
+      .spyOn(Storage.prototype, 'setItem')
+      .mockImplementation(() => {
+        throw new DOMException('storage is full', 'QuotaExceededError');
+      });
+    act(() => first.result.current.setPreferences({ mode: 'quality' }));
+    expect(getPlaybackPreferences().mode).toBe('quality');
+    act(() => second.result.current.setPreferences({ diagnostics: true }));
+    expect(first.result.current.preferences).toEqual({
+      mode: 'quality',
+      diagnostics: true,
+    });
+    write.mockRestore();
+    act(() => first.result.current.setPreferences({ diagnostics: false }));
+    expect(
+      JSON.parse(
+        window.localStorage.getItem(PLAYBACK_PREFERENCES_KEY) ?? 'null'
+      )
+    ).toEqual({ mode: 'quality', diagnostics: false });
   });
 });

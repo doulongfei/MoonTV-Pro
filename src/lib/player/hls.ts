@@ -67,6 +67,21 @@ export function createHlsConfig(
   };
 }
 
+/** startLoad resumes known levels; only loadSource can retry an absent manifest. */
+export function restartHlsNetwork(
+  hls: Pick<Hls, 'loadSource' | 'stopLoad' | 'startLoad'>,
+  url: string,
+  startPosition: number,
+  reloadManifest: boolean
+) {
+  if (reloadManifest) {
+    hls.loadSource(url);
+    return;
+  }
+  hls.stopLoad();
+  hls.startLoad(startPosition);
+}
+
 export function classifyHlsError(data: ErrorData): PlaybackFailure {
   const code = data.response?.code;
   if (code === 401 || code === 403) {

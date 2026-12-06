@@ -6,6 +6,7 @@ import { getAuthInfoFromCookie } from '@/lib/auth';
 import { getConfig, invalidateConfigCache } from '@/lib/config';
 import { getStorage } from '@/lib/db';
 import { IStorage } from '@/lib/types';
+import { isValidUsername, USERNAME_ERROR } from '@/lib/username';
 
 // export const runtime = 'edge';
 
@@ -116,6 +117,12 @@ export async function POST(request: NextRequest) {
     } else {
       switch (action) {
         case 'add': {
+          if (!isValidUsername(targetUsername)) {
+            return NextResponse.json(
+              { error: USERNAME_ERROR },
+              { status: 400 }
+            );
+          }
           if (targetEntry) {
             return NextResponse.json({ error: '用户已存在' }, { status: 400 });
           }

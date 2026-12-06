@@ -4,11 +4,13 @@ import { ReadableStream } from 'stream/web';
 import { TextEncoder } from 'util';
 
 import { mergeSearchResults, streamSearch } from '@/lib/search-stream';
+import { SEARCH_CLIENT_DEADLINE_MS } from '@/lib/search-types';
 import type { SearchResult } from '@/lib/types';
 
 const originalFetch = global.fetch;
 afterEach(() => {
   global.fetch = originalFetch;
+  jest.useRealTimers();
 });
 
 function response(
@@ -94,5 +96,69 @@ describe('incremental search transport', () => {
       b,
       film('c', '3'),
     ]);
+  });
+
+  test('bounds a connection that never returns headers', async () => {
+    jest.useFakeTimers();
+    let transportSignal: AbortSignal | undefined;
+    global.fetch = jest.fn((_url: unknown, init?: RequestInit) => {
+      transportSignal = init?.signal as AbortSignal;
+      return new Promise<Response>(() => undefined);
+    }) as unknown as typeof fetch;
+    const request = streamSearch(
+      'test',
+      new AbortController().signal,
+      () => undefined
+    );
+    jest.advanceTimersByTime(SEARCH_CLIENT_DEADLINE_MS);
+    await expect(request).resolves.toEqual({
+      partial: true,
+      outcome: 'unavailable',
+    });
+    expect(transportSignal?.aborted).toBe(true);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  test('keeps received results when the body stalls until the total deadline', async () => {
+    jest.useFakeTimers();
+    const cancel = jest.fn();
+    const received = jest.fn();
+    response(
+      [
+        new TextEncoder().encode(
+          `data: ${JSON.stringify({ results: [film('a', '1')] })}\n\n`
+        ),
+      ],
+      cancel,
+      false
+    );
+    const request = streamSearch(
+      'test',
+      new AbortController().signal,
+      received
+    );
+    for (let i = 0; i < 12; i++) await Promise.resolve();
+    expect(received).toHaveBeenCalledWith([film('a', '1')]);
+    jest.advanceTimersByTime(SEARCH_CLIENT_DEADLINE_MS);
+    await expect(request).resolves.toEqual({
+      partial: true,
+      outcome: 'partial',
+    });
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  test('preserves the server distinction between unavailable sources and no matches', async () => {
+    response([
+      new TextEncoder().encode(
+        'event: end\ndata: {"partial":true,"outcome":"unavailable","summary":{"failedPages":3}}\n\n'
+      ),
+    ]);
+    await expect(
+      streamSearch('test', new AbortController().signal, () => undefined)
+    ).resolves.toEqual({
+      partial: true,
+      outcome: 'unavailable',
+      summary: { failedPages: 3 },
+    });
   });
 });

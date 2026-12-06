@@ -118,13 +118,18 @@ export class RecoveryBudget {
     if (now - this.stableSince >= RECOVERY_RESET_MS) this.reset();
   }
 
+  /** A wait breaks healthy playback without stopping an already active fault. */
+  interruptHealthyWindow() {
+    this.stableSince = null;
+  }
+
   pause(now: number) {
     if (this.startedAt !== null) {
       this.spentMs += Math.max(0, now - this.startedAt);
       this.startedAt = null;
     }
     // Pausing is not evidence of 30 seconds of healthy playback.
-    this.stableSince = null;
+    this.interruptHealthyWindow();
   }
 
   reset() {

@@ -2,10 +2,12 @@
 
 import { AdminConfig } from './admin.types';
 import { RedisStorage } from './redis.db';
-import { Favorite, IStorage, PlayRecord } from './types';
-
-// 强制使用 Redis
-const STORAGE_TYPE = 'redis';
+import {
+  Favorite,
+  IStorage,
+  PlayRecord,
+  PlayRecordWriteCondition,
+} from './types';
 
 // 创建存储实例
 function createStorage(): IStorage {
@@ -54,6 +56,21 @@ export class DbManager {
   ): Promise<void> {
     const key = generateStorageKey(source, id);
     await this.storage.setPlayRecord(userName, key, record);
+  }
+
+  async compareAndSetPlayRecord(
+    userName: string,
+    source: string,
+    id: string,
+    record: PlayRecord,
+    condition: PlayRecordWriteCondition
+  ) {
+    return this.storage.compareAndSetPlayRecord(
+      userName,
+      generateStorageKey(source, id),
+      record,
+      condition
+    );
   }
 
   async getAllPlayRecords(userName: string): Promise<{

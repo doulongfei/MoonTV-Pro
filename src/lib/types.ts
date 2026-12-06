@@ -12,6 +12,25 @@ export interface PlayRecord {
   total_time: number; // 总进度（秒）
   save_time: number; // 记录保存时间（时间戳）
   search_title: string; // 搜索时使用的标题
+  /** Labels/identity describe an episode, never a signed playback URL. */
+  episode_title?: string;
+  episode_key?: string;
+  episode_identity_version?: 1;
+  play_source?: string;
+  /** Assigned atomically by storage; missing on legacy records means revision zero. */
+  revision?: number;
+}
+
+export interface PlayRecordWriteCondition {
+  expectedRevision: number;
+  writerId?: string;
+  sequence?: number;
+}
+
+export interface PlayRecordWriteResult {
+  applied: boolean;
+  record: PlayRecord | null;
+  conflict?: 'superseded' | 'revision';
 }
 
 // 收藏数据结构
@@ -34,6 +53,12 @@ export interface IStorage {
     key: string,
     record: PlayRecord
   ): Promise<void>;
+  compareAndSetPlayRecord(
+    userName: string,
+    key: string,
+    record: PlayRecord,
+    condition: PlayRecordWriteCondition
+  ): Promise<PlayRecordWriteResult>;
   getAllPlayRecords(userName: string): Promise<{ [key: string]: PlayRecord }>;
   deletePlayRecord(userName: string, key: string): Promise<void>;
 

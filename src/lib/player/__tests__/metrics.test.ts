@@ -101,4 +101,17 @@ describe('bounded recovery episode', () => {
     budget.progress(60000);
     expect(budget.attempts).toBe(1);
   });
+
+  it('breaks the healthy window on buffering without pausing an active fault', () => {
+    const budget = new RecoveryBudget();
+    budget.begin(0);
+    budget.recover(1000);
+    budget.progress(2000);
+    budget.interruptHealthyWindow();
+    budget.progress(60000);
+    expect(budget.attempts).toBe(1);
+    budget.begin(61000);
+    budget.interruptHealthyWindow();
+    expect(budget.elapsed(62000)).toBe(3000);
+  });
 });
