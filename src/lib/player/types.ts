@@ -22,6 +22,24 @@ export interface PlaybackLevel {
 }
 
 export interface PlaybackMetrics {
+  loadStage:
+    | 'idle'
+    | 'attaching'
+    | 'manifest'
+    | 'playlist'
+    | 'key'
+    | 'fragment'
+    | 'media'
+    | 'native';
+  requestBytes: number;
+  networkIdleMs: number | null;
+  lastError: {
+    type: string;
+    details: string;
+    fatal: boolean;
+    httpStatus: number | null;
+    atMs: number;
+  } | null;
   /** Contiguous playable media seconds ahead of the current position. */
   bufferSeconds: number;
   throughputMbps: number | null;

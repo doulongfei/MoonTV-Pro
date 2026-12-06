@@ -45,6 +45,10 @@ export function measureFragment(stats: FragmentTiming) {
 
 export function emptyPlaybackMetrics(): PlaybackMetrics {
   return {
+    loadStage: 'idle',
+    requestBytes: 0,
+    networkIdleMs: null,
+    lastError: null,
     bufferSeconds: 0,
     throughputMbps: null,
     fragmentLoadMs: null,

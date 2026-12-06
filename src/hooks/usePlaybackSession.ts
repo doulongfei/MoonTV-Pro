@@ -1,6 +1,6 @@
 'use client';
 
-import Hls, { ErrorData } from 'hls.js';
+import Hls, { ErrorData, Fragment } from 'hls.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { classifyHlsError, createHlsConfig } from '@/lib/player/hls';
@@ -51,6 +51,9 @@ const INITIAL_STATE: PlaybackState = {
 
 const STALL_RECOVERY_AFTER_MS = 8000;
 const SILENT_STALL_AFTER_MS = 2500;
+const NETWORK_IDLE_AFTER_MS = 10000;
+const NATIVE_STARTUP_IDLE_AFTER_MS = 30000;
+const MEDIA_STARTUP_IDLE_AFTER_MS = 30000;
 
 function sourceHostname(url: string): string {
   try {
@@ -99,6 +102,16 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
       let frameCallbackId: number | null = null;
       let intervalId: ReturnType<typeof setInterval> | null = null;
       let lastProgressAt = attachedAt;
+      let lastMediaActivityAt = attachedAt;
+      let lastNetworkProgressAt = attachedAt;
+      let lastRequestAt = attachedAt;
+      let hasLoadedMainFragment = false;
+      let startupMediaStalled = false;
+      let loadingFragment: Fragment | null = null;
+      let observedFragment: Fragment | null = null;
+      let observedStats: Fragment['stats'] | null = null;
+      let observedBytes = 0;
+      const otherTrackBytes = new WeakMap<Fragment['stats'], number>();
       let lastMediaTime = Math.max(0, options.startTime ?? 0);
       let progressBase = lastMediaTime;
       let rebufferStartedAt: number | null = null;
@@ -124,12 +137,12 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
       setSelectedQuality(-1);
       setLevels([]);
       currentMetrics.sourceHost = sourceHostname(url);
+      currentMetrics.loadStage = 'attaching';
       currentMetrics.playbackRate = options.playbackRate ?? 1;
       metricsRef.current = currentMetrics;
       setMetrics(currentMetrics);
       stateRef.current = { ...INITIAL_STATE, status: 'loading' };
       setState(stateRef.current);
-      budget.begin(attachedAt);
 
       const isCurrent = () =>
         !disposed &&
@@ -202,9 +215,86 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
             (rebufferStartedAt === null ? 0 : now - rebufferStartedAt),
           faultElapsedMs: budget.elapsed(now),
           recoveryAttempts: budget.attempts,
+          networkIdleMs: Math.max(0, now - lastNetworkProgressAt),
         };
         metricsRef.current = currentMetrics;
         setMetrics(currentMetrics);
+      };
+
+      const networkProgress = () => {
+        const now = performance.now();
+        lastNetworkProgressAt = now;
+        // Bytes/complete responses demonstrate that the network is advancing.
+        // This does not re-arm recovery: only healthy media playback does that.
+        if (
+          budget.active &&
+          (lastFailure.kind === 'network' || (!ready && startupMediaStalled))
+        )
+          budget.pause(now);
+      };
+
+      const mediaProgress = () => {
+        const now = performance.now();
+        lastMediaActivityAt = now;
+        if (!ready && startupMediaStalled) budget.pause(now);
+      };
+
+      const requestStage = (stage: PlaybackMetrics['loadStage']) => {
+        if (!isCurrent() || terminal) return;
+        currentMetrics.loadStage = stage;
+        lastRequestAt = performance.now();
+      };
+
+      const observeNetwork = () => {
+        const inFlight = session.hls?.inFlightFragments;
+        let activeRequest = false;
+        // An alternate audio/subtitle request may still be making startup
+        // progress after the main fragment has finished downloading.
+        Object.values(inFlight ?? {}).forEach((flight) => {
+          const fragment = flight?.frag;
+          if (!fragment) return;
+          const { stats } = fragment;
+          if (!stats.loading.end && !stats.aborted) activeRequest = true;
+          if (fragment.type === 'main') return;
+          const previous = otherTrackBytes.get(stats) ?? 0;
+          if (stats.loaded > previous) networkProgress();
+          otherTrackBytes.set(stats, stats.loaded);
+        });
+        const fragment = inFlight?.main?.frag ?? loadingFragment;
+        if (!fragment) return activeRequest;
+        if (!fragment.stats.loading.end && !fragment.stats.aborted)
+          activeRequest = true;
+        if (
+          fragment !== observedFragment ||
+          fragment.stats !== observedStats ||
+          fragment.stats.loaded < observedBytes
+        ) {
+          observedFragment = fragment;
+          observedStats = fragment.stats;
+          observedBytes = 0;
+        }
+        const bytes = fragment.stats.loaded;
+        currentMetrics.requestBytes = bytes;
+        if (bytes > observedBytes) {
+          observedBytes = bytes;
+          networkProgress();
+        }
+        if (
+          bytes > 0 &&
+          !fragment.stats.loading.end &&
+          !fragment.stats.aborted &&
+          performance.now() - lastNetworkProgressAt >= NETWORK_IDLE_AFTER_MS
+        ) {
+          lastFailure = {
+            kind: 'network',
+            permanent: false,
+            message: '视频分片传输长时间没有进展，请重试或手动换源。',
+          };
+          // Confirmed inactivity starts the fault clock. Time spent receiving
+          // a slow but healthy first fragment is never charged to this budget.
+          budget.begin(performance.now());
+        }
+        return activeRequest;
       };
 
       const fail = (message: string) => {
@@ -293,6 +383,7 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
       const markReady = () => {
         if (!isCurrent() || terminal || ready) return;
         ready = true;
+        startupMediaStalled = false;
         ignorePause = false;
         currentMetrics.startupMs = performance.now() - attachedAt;
         // A successful first load without recovery must not consume a later
@@ -318,6 +409,7 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
         const time = mediaTime ?? video.currentTime;
         const targetReached = atTarget();
         if (framePresented && targetReached && time >= session.target - 0.35) {
+          if (!hasTargetFrame) mediaProgress();
           hasTargetFrame = true;
         }
         if (
@@ -341,6 +433,7 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
         }
         const advanced = time > lastMediaTime + 0.02;
         if (advanced && targetReached && !seeking && video.readyState >= 2) {
+          mediaProgress();
           lastProgressAt = now;
           lastMediaTime = time;
           if (hasTargetFrame) {
@@ -365,7 +458,28 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
         )
           return;
         const now = performance.now();
-        budget.begin(now);
+        if (!ready) {
+          updateState({ status: 'loading' });
+          return;
+        }
+        if (getContinuousBufferSeconds(video.buffered, video.currentTime) > 2) {
+          lastFailure = {
+            kind: 'media',
+            permanent: false,
+            message: '媒体解码长时间没有进展，请重试或手动换源。',
+          };
+          budget.begin(now);
+        } else if (
+          now - Math.max(lastNetworkProgressAt, lastRequestAt) >=
+          NETWORK_IDLE_AFTER_MS
+        ) {
+          lastFailure = {
+            kind: 'network',
+            permanent: false,
+            message: '播放源长时间未能恢复，请重试或手动换源。',
+          };
+          budget.begin(now);
+        }
         if (ready && rebufferStartedAt === null) {
           rebufferStartedAt = now;
           currentMetrics.rebufferCount += 1;
@@ -388,6 +502,11 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
         lastMediaTime = session.target;
         ignorePause = !session.hls || kind === 'media';
         playRequested = false;
+        // A previously completed fragment does not prove that the reattached
+        // pipeline has received media. Its fault budget remains cumulative.
+        hasLoadedMainFragment = false;
+        loadingFragment = null;
+        lastMediaActivityAt = now;
         updateState({ status: 'recovering' });
         try {
           if (session.hls) {
@@ -418,20 +537,29 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
         // A media reset can emit pause. Once the new metadata has arrived,
         // subsequent pauses represent an actionable user/player request.
         ignorePause = false;
+        mediaProgress();
+        if (!session.hls) networkProgress();
         applyPosition();
         requestPlay();
       });
       listen('loadeddata', () => {
+        mediaProgress();
+        if (!session.hls) networkProgress();
         applyPosition();
         observeProgress();
         requestPlay();
       });
       listen('canplay', () => {
+        mediaProgress();
+        if (!session.hls) networkProgress();
         applyPosition();
         observeProgress();
         requestPlay();
       });
-      listen('progress', applyPosition);
+      listen('progress', () => {
+        if (!session.hls) networkProgress();
+        applyPosition();
+      });
       listen('timeupdate', () => observeProgress());
       listen('playing', () => {
         ignorePause = false;
@@ -468,7 +596,6 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
         progressBase = video.currentTime;
         lastMediaTime = video.currentTime;
         hasTargetFrame = false;
-        budget.begin(performance.now());
         updateState({ status: 'seeking' });
       });
       listen('seeked', () => {
@@ -559,8 +686,31 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
           (video as HTMLVideoElement & { hls?: Hls }).hls = hls;
           currentMetrics.workerStatus = 'requested';
           updateState({ engine: 'hls.js' });
-          hls.on(Hls.Events.MEDIA_ATTACHED, () => {
+          hls.once(Hls.Events.MEDIA_ATTACHED, () => {
             if (isCurrent() && !terminal) hls.loadSource(url);
+          });
+          hls.on(Hls.Events.MANIFEST_LOADING, () => requestStage('manifest'));
+          hls.on(Hls.Events.LEVEL_LOADING, () => requestStage('playlist'));
+          hls.on(Hls.Events.KEY_LOADING, () => requestStage('key'));
+          hls.on(Hls.Events.MANIFEST_LOADED, () => {
+            if (isCurrent() && !terminal) networkProgress();
+          });
+          hls.on(Hls.Events.LEVEL_LOADED, () => {
+            if (isCurrent() && !terminal) networkProgress();
+          });
+          hls.on(Hls.Events.KEY_LOADED, () => {
+            if (isCurrent() && !terminal) networkProgress();
+          });
+          hls.on(Hls.Events.FRAG_LOADING, (_, data) => {
+            if (!isCurrent() || terminal) return;
+            if (data.frag.type === 'main') loadingFragment = data.frag;
+            requestStage('fragment');
+          });
+          hls.on(Hls.Events.FRAG_PARSED, () => {
+            if (isCurrent() && !terminal) mediaProgress();
+          });
+          hls.on(Hls.Events.BUFFER_APPENDED, () => {
+            if (isCurrent() && !terminal) mediaProgress();
           });
           hls.on(Hls.Events.MANIFEST_PARSED, () => {
             if (!isCurrent() || terminal) return;
@@ -583,13 +733,13 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
             requestPlay();
           });
           hls.on(Hls.Events.FRAG_LOADED, (_, data) => {
-            if (
-              !isCurrent() ||
-              terminal ||
-              data.frag.type !== 'main' ||
-              data.frag.sn === 'initSegment'
-            )
+            if (!isCurrent() || terminal) return;
+            networkProgress();
+            if (data.frag.type !== 'main' || data.frag.sn === 'initSegment')
               return;
+            hasLoadedMainFragment = true;
+            currentMetrics.loadStage = 'media';
+            currentMetrics.requestBytes = data.frag.stats.loaded;
             const sample = measureFragment(data.frag.stats);
             if (!sample) return;
             currentMetrics = {
@@ -607,6 +757,13 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
           });
           hls.on(Hls.Events.ERROR, (_, data: ErrorData) => {
             if (!isCurrent() || terminal) return;
+            currentMetrics.lastError = {
+              type: data.type,
+              details: data.details,
+              fatal: data.fatal,
+              httpStatus: data.response?.code ?? null,
+              atMs: performance.now() - attachedAt,
+            };
             if (data.event === 'demuxerWorker') {
               currentMetrics.workerStatus = 'fallback';
               // hls.js performs its own worker-to-main-thread fallback.
@@ -614,17 +771,22 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
             }
             if (data.details === Hls.ErrorDetails.INTERNAL_ABORTED) return;
             lastFailure = classifyHlsError(data);
-            if (lastFailure.permanent) {
+            if (lastFailure.permanent && data.fatal) {
               fail(lastFailure.message);
               return;
             }
-            const now = performance.now();
-            const started =
-              data.stats?.loading.start ?? data.frag?.stats.loading.start;
-            budget.begin(
-              now,
-              started !== undefined && started > 0 ? started : now
-            );
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !data.fatal) {
+              // HLS.js may recover a bad variant/segment internally. Do not
+              // promote a non-fatal HTTP response into a terminal source error.
+              lastFailure = {
+                ...lastFailure,
+                kind: 'network',
+                permanent: false,
+              };
+            }
+            // The first confirmed error starts the shared retry budget; normal
+            // TTFB, playlist/key setup and byte transfer are not failure time.
+            budget.begin(performance.now());
             if (data.fatal) recover(lastFailure.kind);
           });
           hls.attachMedia(video);
@@ -634,6 +796,7 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
           video.canPlayType('application/x-mpegURL')
         ) {
           currentMetrics.workerStatus = 'native';
+          currentMetrics.loadStage = 'native';
           updateState({ engine: 'native' });
           video.src = url;
           video.load();
@@ -649,7 +812,47 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
         intervalId = setInterval(() => {
           if (!isCurrent() || terminal) return;
           const now = performance.now();
+          const activeFragmentRequest = observeNetwork();
           observeProgress();
+          if (
+            session.hls &&
+            !ready &&
+            !session.paused &&
+            hasLoadedMainFragment &&
+            !activeFragmentRequest &&
+            now -
+              Math.max(
+                lastMediaActivityAt,
+                lastProgressAt,
+                lastNetworkProgressAt,
+                lastRequestAt
+              ) >=
+              MEDIA_STARTUP_IDLE_AFTER_MS
+          ) {
+            // Download completion alone cannot establish a decoded first frame.
+            // Only a quiet pipeline gets this separate, bounded media recovery.
+            startupMediaStalled = true;
+            lastFailure = {
+              kind: 'media',
+              permanent: false,
+              message: '视频已下载但首帧长时间未能解码，请重试或手动换源。',
+            };
+            budget.begin(now);
+          }
+          if (
+            !session.hls &&
+            stateRef.current.engine === 'native' &&
+            !ready &&
+            !session.paused &&
+            now - lastNetworkProgressAt >= NATIVE_STARTUP_IDLE_AFTER_MS
+          ) {
+            lastFailure = {
+              kind: 'network',
+              permanent: false,
+              message: '原生播放器长时间没有加载进展，请重试或手动换源。',
+            };
+            budget.begin(now);
+          }
           if (
             ready &&
             !session.paused &&
@@ -668,13 +871,20 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
             if (
               !session.paused &&
               now - lastProgressAt >= STALL_RECOVERY_AFTER_MS &&
+              (lastFailure.kind !== 'network' ||
+                now - Math.max(lastNetworkProgressAt, lastRequestAt) >=
+                  NETWORK_IDLE_AFTER_MS) &&
               budget.attempts === 0
             ) {
               const buffered = getContinuousBufferSeconds(
                 video.buffered,
                 video.currentTime
               );
-              recover(buffered > 2 ? 'media' : 'network');
+              recover(
+                lastFailure.kind === 'media' || buffered > 2
+                  ? 'media'
+                  : 'network'
+              );
             }
           }
           snapshotMetrics();

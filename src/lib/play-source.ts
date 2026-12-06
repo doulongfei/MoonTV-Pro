@@ -29,11 +29,11 @@ function isHlsUrl(value: string): boolean {
 
 /** Parse MacCMS groups/episodes without truncating signed URLs at .m3u8. */
 export function parsePlaySources(
-  playUrls = '',
-  playFrom = ''
+  playUrls: string | null = '',
+  playFrom: string | null = ''
 ): ParsedPlaySource {
-  const names = playFrom.split('$$$');
-  const groups = playUrls.split('$$$').map((group, index) => {
+  const names = (playFrom ?? '').split('$$$');
+  const groups = (playUrls ?? '').split('$$$').map((group, index) => {
     const seen = new Set<string>();
     const entries: { url: string; title: string }[] = [];
 

@@ -33,6 +33,18 @@ describe('play source parsing', () => {
     expect(parsePlaySources(url).episodes).toEqual([url]);
   });
 
+  it('accepts nullable upstream play fields without losing a valid URL', () => {
+    const url = 'https://cdn.example/1.m3u8?token=keep%2Bthis';
+    expect(parsePlaySources(`第1集$${url}`, null)).toEqual({
+      episodes: [url],
+      episode_titles: ['第1集'],
+    });
+    expect(parsePlaySources(null, null)).toEqual({
+      episodes: [],
+      episode_titles: [],
+    });
+  });
+
   it('preserves direct HTTP media compatibility and rejects executable/relative URLs', () => {
     expect(
       parsePlaySources('正片$https://cdn.example/video.mp4?t=1').episodes

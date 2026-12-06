@@ -27,6 +27,16 @@ const buttonClass =
   'rounded-lg px-3 py-2 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-400';
 const value = (number: number | null, suffix: string, divisor = 1) =>
   number === null ? '暂无样本' : `${(number / divisor).toFixed(1)}${suffix}`;
+const loadStageLabels: Record<Session['metrics']['loadStage'], string> = {
+  idle: '尚未加载',
+  attaching: '连接播放器',
+  manifest: '获取入口清单',
+  playlist: '获取媒体清单',
+  key: '获取解密密钥',
+  fragment: '下载视频分片',
+  media: '处理媒体数据',
+  native: '浏览器原生加载',
+};
 
 export default function PlaybackStatus({
   playback,
@@ -47,6 +57,7 @@ export default function PlaybackStatus({
 }: Props) {
   const { status, state, metrics } = playback;
   const [showBuffering, setShowBuffering] = useState(false);
+  const [showLoadingActions, setShowLoadingActions] = useState(false);
   const [copyMessage, setCopyMessage] = useState('');
   const [diagnosticText, setDiagnosticText] = useState('');
   useEffect(() => {
@@ -55,6 +66,14 @@ export default function PlaybackStatus({
     const timer = setTimeout(() => setShowBuffering(true), 500);
     return () => clearTimeout(timer);
   }, [status]);
+  useEffect(() => {
+    setShowLoadingActions(false);
+    if (resolving || status !== 'loading') return;
+    // A slow, healthy first load is not a failure. Offer controls without
+    // consuming the media session's recovery budget or restarting requests.
+    const timer = setTimeout(() => setShowLoadingActions(true), 3000);
+    return () => clearTimeout(timer);
+  }, [resolving, status]);
   const failed = !resolving && (status === 'failed' || Boolean(initialError));
   const preparing = resolving || status === 'loading' || status === 'idle';
   const recovering = status === 'recovering';
@@ -63,7 +82,9 @@ export default function PlaybackStatus({
     : resolving
     ? '正在获取播放地址…'
     : preparing
-    ? '正在准备播放…'
+    ? showLoadingActions && !state.ready
+      ? '正在加载视频，可继续等待或选择其他线路…'
+      : '正在准备播放…'
     : recovering
     ? '当前线路暂时无法播放，正在恢复…'
     : showBuffering
@@ -72,7 +93,11 @@ export default function PlaybackStatus({
     ? '正在加载所选位置…'
     : '';
   const allowActions =
-    !resolving && (failed || recovering || metrics.faultElapsedMs >= 3000);
+    !resolving &&
+    (failed ||
+      recovering ||
+      metrics.faultElapsedMs >= 3000 ||
+      (status === 'loading' && showLoadingActions));
   const payloadRatio =
     metrics.fragmentLoadMs !== null && metrics.fragmentDurationSeconds
       ? metrics.fragmentLoadMs /
@@ -160,14 +185,14 @@ export default function PlaybackStatus({
           </div>
         </div>
       )}
-      {status === 'paused' && !state.ready && !failed && (
+      {status === 'paused' && !failed && !resolving && (
         <div className='absolute inset-0 flex items-center justify-center'>
           <button
             type='button'
             className={`${buttonClass} pointer-events-auto bg-green-600`}
             onClick={onPlay}
           >
-            点击播放
+            {state.ready ? '继续播放' : '点击播放'}
           </button>
         </div>
       )}
@@ -209,6 +234,27 @@ export default function PlaybackStatus({
             </button>
           </div>
           <dl className='grid grid-cols-2 gap-x-3 gap-y-2'>
+            <dt>当前加载阶段</dt>
+            <dd>{loadStageLabels[metrics.loadStage]}</dd>
+            <dt>当前／最近分片已接收</dt>
+            <dd>
+              {state.engine === 'hls.js'
+                ? value(metrics.requestBytes, ' KB', 1024)
+                : '暂无分片样本'}
+            </dd>
+            <dt>距最近响应或数据进展</dt>
+            <dd>{value(metrics.networkIdleMs, ' 秒', 1000)}</dd>
+            {metrics.lastError && (
+              <>
+                <dt>最近加载错误</dt>
+                <dd className='break-all'>
+                  {metrics.lastError.details}
+                  {metrics.lastError.httpStatus
+                    ? ` · HTTP ${metrics.lastError.httpStatus}`
+                    : ''}
+                </dd>
+              </>
+            )}
             <dt>前方可连续播放</dt>
             <dd>
               {(metrics.bufferSeconds / Math.max(playbackRate, 0.1)).toFixed(1)}{' '}
@@ -254,7 +300,7 @@ export default function PlaybackStatus({
             </dd>
           </dl>
           <p className='mt-3 leading-relaxed text-gray-400'>
-            速度为近期已完成分片的平滑估计，不代表实时网速。缓冲充足时暂停下载是正常行为；画质与当前倍速也影响所需带宽。
+            速度为近期已完成分片的平滑估计，不代表实时网速。首段仍有数据进展时会继续加载；响应间隔不单独代表卡顿。缓冲充足时暂停下载是正常行为，画质与倍速也影响所需带宽。
           </p>
           <button
             type='button'

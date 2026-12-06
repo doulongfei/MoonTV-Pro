@@ -1,0 +1,198 @@
+/* eslint-env jest */
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from '@testing-library/react';
+import type { ComponentProps } from 'react';
+
+import { emptyPlaybackMetrics } from '@/lib/player/metrics';
+
+import PlaybackStatus from '../PlaybackStatus';
+
+type Props = ComponentProps<typeof PlaybackStatus>;
+
+function session(
+  status: Props['playback']['status'] = 'loading',
+  ready = false
+): Props['playback'] {
+  return {
+    attach: jest.fn(() => () => undefined),
+    destroy: jest.fn(),
+    retry: jest.fn(),
+    setQuality: jest.fn(),
+    getPlaybackIntent: jest.fn(() => ({
+      paused: status === 'paused',
+      playbackRate: 1,
+    })),
+    status,
+    state: { status, ready, error: null, engine: 'hls.js' },
+    metrics: Object.freeze(emptyPlaybackMetrics()),
+    levels: [],
+    selectedQuality: -1,
+    copyDiagnostics: jest.fn(async () => true),
+    exportDiagnostics: jest.fn(() => '{}'),
+  };
+}
+
+function props(playback = session()): Props {
+  return {
+    playback,
+    resolving: false,
+    initialError: null,
+    retry: jest.fn(),
+    onAutoQuality: jest.fn(),
+    onSources: jest.fn(),
+    onPlay: jest.fn(),
+    diagnostics: false,
+    playbackRate: 1,
+    onDiagnosticsChange: jest.fn(),
+    notice: '',
+    onDismissNotice: jest.fn(),
+    onRestart: jest.fn(),
+  };
+}
+
+beforeEach(() => jest.useFakeTimers());
+afterEach(() => {
+  cleanup();
+  jest.useRealTimers();
+});
+
+describe('playback status controls', () => {
+  it.each([
+    { ready: false, label: '点击播放' },
+    { ready: true, label: '继续播放' },
+  ])(
+    'keeps an explicit play control when paused with ready=$ready',
+    ({ ready, label }) => {
+      const input = props(session('paused', ready));
+      render(<PlaybackStatus {...input} />);
+
+      fireEvent.click(screen.getByRole('button', { name: label }));
+
+      expect(input.onPlay).toHaveBeenCalledTimes(1);
+      expect(input.playback.attach).not.toHaveBeenCalled();
+      expect(input.playback.destroy).not.toHaveBeenCalled();
+      expect(input.playback.retry).not.toHaveBeenCalled();
+      expect(screen.queryByText('正在准备播放…')).not.toBeInTheDocument();
+    }
+  );
+
+  it('offers source and diagnostic controls after three seconds of healthy loading without recovery', () => {
+    const input = props();
+    render(<PlaybackStatus {...input} />);
+
+    act(() => jest.advanceTimersByTime(2999));
+    expect(
+      screen.queryByRole('button', { name: '选择其他线路' })
+    ).not.toBeInTheDocument();
+    act(() => jest.advanceTimersByTime(1));
+
+    fireEvent.click(screen.getByRole('button', { name: '选择其他线路' }));
+    fireEvent.click(screen.getByRole('button', { name: '查看诊断' }));
+    expect(input.onSources).toHaveBeenCalledTimes(1);
+    expect(input.onDiagnosticsChange).toHaveBeenCalledWith(true);
+    expect(
+      screen.getByText('正在加载视频，可继续等待或选择其他线路…')
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: '重试当前线路' })
+    ).not.toBeInTheDocument();
+    expect(input.playback.metrics.faultElapsedMs).toBe(0);
+    expect(input.playback.metrics.recoveryAttempts).toBe(0);
+    expect(input.playback.status).toBe('loading');
+    expect(input.retry).not.toHaveBeenCalled();
+    expect(input.playback.retry).not.toHaveBeenCalled();
+    expect(input.playback.attach).not.toHaveBeenCalled();
+    expect(input.playback.destroy).not.toHaveBeenCalled();
+  });
+
+  it('starts a fresh waiting interval after playback resumes instead of keeping a stale timer', () => {
+    const input = props();
+    const view = render(<PlaybackStatus {...input} />);
+    act(() => jest.advanceTimersByTime(2000));
+
+    view.rerender(
+      <PlaybackStatus {...input} playback={session('playing', true)} />
+    );
+    act(() => jest.advanceTimersByTime(5000));
+    expect(
+      screen.queryByRole('button', { name: '选择其他线路' })
+    ).not.toBeInTheDocument();
+
+    view.rerender(<PlaybackStatus {...input} playback={session('loading')} />);
+    act(() => jest.advanceTimersByTime(2999));
+    expect(
+      screen.queryByRole('button', { name: '选择其他线路' })
+    ).not.toBeInTheDocument();
+    act(() => jest.advanceTimersByTime(1));
+    expect(
+      screen.getByRole('button', { name: '选择其他线路' })
+    ).toBeInTheDocument();
+  });
+
+  it('keeps metadata cancellation and does not expose an old paused session while resolving', () => {
+    const input = props(session('paused', true));
+    const onCancelPreparation = jest.fn();
+    const view = render(
+      <PlaybackStatus
+        {...input}
+        resolving
+        onCancelPreparation={onCancelPreparation}
+      />
+    );
+
+    act(() => jest.advanceTimersByTime(10000));
+    expect(screen.getByText('正在获取播放地址…')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: '继续播放' })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: '选择其他线路' })
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '取消切换' }));
+    expect(onCancelPreparation).toHaveBeenCalledTimes(1);
+
+    view.rerender(<PlaybackStatus {...input} playback={session()} />);
+    expect(
+      screen.queryByRole('button', { name: '选择其他线路' })
+    ).not.toBeInTheDocument();
+    act(() => jest.advanceTimersByTime(3000));
+    expect(
+      screen.getByRole('button', { name: '选择其他线路' })
+    ).toBeInTheDocument();
+  });
+
+  it('preserves immediate fault actions before the healthy-loading delay', () => {
+    const input = props(session('failed'));
+    const view = render(<PlaybackStatus {...input} />);
+    fireEvent.click(screen.getByRole('button', { name: '重试当前线路' }));
+    expect(input.retry).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByRole('button', { name: '选择其他线路' })
+    ).toBeInTheDocument();
+
+    view.rerender(
+      <PlaybackStatus {...input} playback={session('recovering')} />
+    );
+    expect(
+      screen.getByRole('button', { name: '选择其他线路' })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: '查看诊断' })
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: '重试当前线路' })
+    ).not.toBeInTheDocument();
+  });
+
+  it('clears the loading timer when the status overlay unmounts', () => {
+    const view = render(<PlaybackStatus {...props()} />);
+    expect(jest.getTimerCount()).toBe(1);
+    view.unmount();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+});

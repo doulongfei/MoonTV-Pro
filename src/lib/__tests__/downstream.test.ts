@@ -63,6 +63,196 @@ describe('downstream metadata boundary', () => {
     expect(detail.play_source).toBe('hls');
   });
 
+  it('falls back to content URLs when upstream play fields are explicitly null', async () => {
+    const url = 'https://cdn.example/fallback.m3u8?signature=a%2Fb';
+    global.fetch = jest.fn(async () =>
+      jsonResponse({
+        list: [
+          {
+            ...item,
+            vod_play_url: null,
+            vod_play_from: null,
+            vod_content: url,
+          },
+        ],
+      })
+    );
+    const page = await searchPageFromApi(site, 'nullable-play-fields', 1, {
+      cacheScope: 'null-play-fields',
+    });
+    const detail = await getDetailFromApi(site, '123', {
+      cacheScope: 'null-play-fields',
+    });
+    expect(page.results[0]).toEqual(detail);
+    expect(detail.episodes).toEqual([url]);
+  });
+
+  it.each([undefined, null])(
+    'uses the requested detail ID for a single result with ID %s',
+    async (vod_id) => {
+      global.fetch = jest.fn(async () =>
+        jsonResponse({ list: [{ ...item, vod_id }] })
+      );
+      const detail = await getDetailFromApi(site, 'authorized-id', {
+        cacheScope: `detail-missing-id-${String(vod_id)}`,
+      });
+      expect(detail.id).toBe('authorized-id');
+      expect(detail.episodes).toHaveLength(2);
+      expect(detail.episode_titles).toEqual(['第1集', '第2集']);
+    }
+  );
+
+  it('prefers the exact requested ID over an earlier playable unidentified result', async () => {
+    global.fetch = jest.fn(async () =>
+      jsonResponse({
+        list: [
+          {
+            ...item,
+            vod_id: undefined,
+            vod_name: 'Unrelated Movie',
+            vod_play_url: '正片$https://cdn.example/wrong.m3u8',
+          },
+          { ...item, vod_name: 'Requested Movie' },
+        ],
+      })
+    );
+    const detail = await getDetailFromApi(site, '123', {
+      cacheScope: 'detail-exact-id-priority',
+    });
+    expect(detail.id).toBe('123');
+    expect(detail.title).toBe('Requested Movie');
+    expect(detail.episodes[0]).toBe(
+      'https://cdn.example/1.m3u8?token=a%2Fb&expires=1800000000'
+    );
+  });
+
+  it('does not relabel a single result with an explicitly different ID', async () => {
+    global.fetch = jest.fn(async () =>
+      jsonResponse({ list: [{ ...item, vod_id: 456 }] })
+    );
+    await expect(
+      getDetailFromApi(site, '123', { cacheScope: 'detail-mismatched-id' })
+    ).rejects.toThrow('获取到的详情内容无效');
+  });
+
+  it('does not guess which of several unidentified detail results was requested', async () => {
+    global.fetch = jest.fn(async () =>
+      jsonResponse({
+        list: [
+          { ...item, vod_id: undefined, vod_name: 'First Movie' },
+          { ...item, vod_id: null, vod_name: 'Second Movie' },
+        ],
+      })
+    );
+    await expect(
+      getDetailFromApi(site, '123', { cacheScope: 'detail-ambiguous-ids' })
+    ).rejects.toThrow('获取到的详情内容无效');
+  });
+
+  it('does not offer search entries without a usable source ID', async () => {
+    global.fetch = jest.fn(async () =>
+      jsonResponse({
+        list: [
+          ...[undefined, null, '', ' ', {}, 'invalid/id'].map((vod_id) => ({
+            ...item,
+            vod_id,
+          })),
+          item,
+          { ...item, vod_id: 'episode-123_a' },
+        ],
+      })
+    );
+    const page = await searchPageFromApi(site, 'usable-search-ids', 1, {
+      cacheScope: 'search-missing-id',
+    });
+    expect(page.results.map((result) => result.id)).toEqual([
+      '123',
+      'episode-123_a',
+    ]);
+  });
+
+  it('uses playable JSON detail without requesting a configured HTML page', async () => {
+    global.fetch = jest.fn(async () => jsonResponse({ list: [item] }));
+    const detail = await getDetailFromApi(
+      { ...site, detail: 'https://legacy.example' },
+      '123',
+      { cacheScope: 'json-before-html' }
+    );
+    expect(detail.episodes).toHaveLength(2);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(String(jest.mocked(global.fetch).mock.calls[0][0])).toBe(
+      'https://api.example/vod?ac=videolist&ids=123'
+    );
+  });
+
+  it.each(['empty', 'unsupported'])(
+    'keeps the configured HTML fallback when JSON detail is %s',
+    async (responseType) => {
+      const url = 'https://cdn.example/legacy.m3u8?token=still%2Bcomplete';
+      global.fetch = jest.fn(async (requestUrl) => {
+        if (String(requestUrl).startsWith(site.api)) {
+          return responseType === 'empty'
+            ? jsonResponse({
+                list: [{ ...item, vod_play_url: null, vod_content: '' }],
+              })
+            : ({
+                ok: true,
+                text: async () => '<rss><list /></rss>',
+              } as Response);
+        }
+        return {
+          ok: true,
+          text: async () => `<h1>Example Movie</h1><a href="${url}">第1集</a>`,
+        } as Response;
+      });
+      const detail = await getDetailFromApi(
+        { ...site, detail: 'https://legacy.example' },
+        '123',
+        { cacheScope: `html-fallback-${responseType}` }
+      );
+      expect(detail.id).toBe('123');
+      expect(detail.episodes).toEqual([url]);
+      expect(
+        jest.mocked(global.fetch).mock.calls.map(([url]) => String(url))
+      ).toEqual([
+        'https://api.example/vod?ac=videolist&ids=123',
+        'https://legacy.example/index.php/vod/detail/id/123.html',
+      ]);
+    }
+  );
+
+  it('rejects an HTML verification page instead of returning empty playback success', async () => {
+    global.fetch = jest.fn(async (requestUrl) =>
+      String(requestUrl).startsWith(site.api)
+        ? jsonResponse({
+            list: [{ ...item, vod_play_url: null, vod_content: '' }],
+          })
+        : ({
+            ok: true,
+            text: async () =>
+              '<html><title>Verify Yourself</title><form>Verification required</form></html>',
+          } as Response)
+    );
+    await expect(
+      getDetailFromApi({ ...site, detail: 'https://legacy.example' }, '123', {
+        cacheScope: 'html-verification',
+      })
+    ).rejects.toThrow('详情页未提供可播放地址');
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not request an alternate page after the API rejects access', async () => {
+    global.fetch = jest.fn(
+      async () => ({ ok: false, status: 403 } as Response)
+    );
+    await expect(
+      getDetailFromApi({ ...site, detail: 'https://legacy.example' }, '123', {
+        cacheScope: 'api-access-denied',
+      })
+    ).rejects.toThrow('403');
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('does not reuse metadata after the allowed source scope or endpoint changes', async () => {
     const plainItem = {
       ...item,

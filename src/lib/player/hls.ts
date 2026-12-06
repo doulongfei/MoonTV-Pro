@@ -32,32 +32,34 @@ export function createHlsConfig(
     preserveManualLevelOnError: true,
     manifestLoadPolicy: {
       default: {
-        maxTimeToFirstByteMs: 6000,
-        maxLoadTimeMs: 8000,
+        maxTimeToFirstByteMs: 10000,
+        maxLoadTimeMs: 20000,
         timeoutRetry: { ...retry },
         errorRetry: { ...retry },
       },
     },
     playlistLoadPolicy: {
       default: {
-        maxTimeToFirstByteMs: 6000,
-        maxLoadTimeMs: 8000,
+        maxTimeToFirstByteMs: 10000,
+        maxLoadTimeMs: 20000,
         timeoutRetry: { ...retry },
         errorRetry: { ...retry },
       },
     },
     fragLoadPolicy: {
       default: {
-        maxTimeToFirstByteMs: 8000,
-        maxLoadTimeMs: 12000,
+        // A VOD fragment may contain many seconds of media. Retain HLS.js's
+        // normal transfer allowance; the session detects actual byte inactivity.
+        maxTimeToFirstByteMs: 10000,
+        maxLoadTimeMs: 120000,
         timeoutRetry: { ...retry },
         errorRetry: { ...retry },
       },
     },
     keyLoadPolicy: {
       default: {
-        maxTimeToFirstByteMs: 6000,
-        maxLoadTimeMs: 8000,
+        maxTimeToFirstByteMs: 10000,
+        maxLoadTimeMs: 20000,
         timeoutRetry: { ...retry },
         errorRetry: { ...retry },
       },

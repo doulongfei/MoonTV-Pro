@@ -15,6 +15,8 @@ describe('HLS playback configuration', () => {
     expect(config.maxMaxBufferLength).toBe(120);
     expect(config.backBufferLength).toBe(30);
     expect(config.fragLoadPolicy?.default.errorRetry?.maxNumRetry).toBe(1);
+    expect(config.fragLoadPolicy?.default.maxTimeToFirstByteMs).toBe(10000);
+    expect(config.fragLoadPolicy?.default.maxLoadTimeMs).toBe(120000);
   });
 
   it('keeps authorization and missing resources out of automatic retry loops', () => {

@@ -7,17 +7,19 @@ import { fetchTextWithTimeout, throwIfAborted } from './request-control';
 import { metadataCacheTtl, SearchRequestCache } from './search-cache';
 
 interface ApiSearchItem {
-  vod_id: string | number;
+  vod_id?: string | number | null;
   vod_name: string;
   vod_pic?: string;
-  vod_play_url?: string;
-  vod_play_from?: string;
+  vod_play_url?: string | null;
+  vod_play_from?: string | null;
   vod_class?: string;
   vod_year?: string;
   vod_content?: string;
   vod_douban_id?: number;
   type_name?: string;
 }
+
+type IdentifiedApiSearchItem = ApiSearchItem & { vod_id: string | number };
 
 interface ApiSearchResponse {
   list?: ApiSearchItem[];
@@ -56,7 +58,10 @@ function cacheKey(
   ]);
 }
 
-function toSearchResult(item: ApiSearchItem, apiSite: ApiSite): SearchResult {
+function toSearchResult(
+  item: IdentifiedApiSearchItem,
+  apiSite: ApiSite
+): SearchResult {
   let playSource = parsePlaySources(item.vod_play_url, item.vod_play_from);
   if (!playSource.episodes.length && item.vod_content) {
     playSource = parseHlsUrlsFromText(item.vod_content);
@@ -76,13 +81,13 @@ function toSearchResult(item: ApiSearchItem, apiSite: ApiSite): SearchResult {
   };
 }
 
-function validItems(data: ApiSearchResponse): ApiSearchItem[] {
+function validItems(data: ApiSearchResponse): IdentifiedApiSearchItem[] {
   if (!Array.isArray(data?.list)) return [];
   return data.list.filter(
-    (item) =>
+    (item): item is IdentifiedApiSearchItem =>
       item &&
-      item.vod_id !== undefined &&
-      item.vod_id !== null &&
+      (typeof item.vod_id === 'string' || typeof item.vod_id === 'number') &&
+      /^[\w-]+$/.test(String(item.vod_id)) &&
       typeof item.vod_name === 'string'
   );
 }
@@ -171,19 +176,50 @@ export function getDetailFromApi(
   return detailCache.get(
     cacheKey(apiSite, 'detail', id, options.cacheScope),
     async (signal) => {
-      if (apiSite.detail) return handleSpecialSourceDetail(id, apiSite, signal);
       const detailUrl = `${apiSite.api}${
         API_CONFIG.detail.path
       }${encodeURIComponent(id)}`;
+      // Transport failures and cancellation keep their original error. Only an
+      // unsupported/empty JSON payload should try the configured HTML format.
       const text = await fetchTextWithTimeout(
         detailUrl,
         API_CONFIG.detail.headers,
         signal
       );
-      const data = JSON.parse(text) as ApiSearchResponse;
-      const item = validItems(data)[0];
-      if (!item) throw new Error('获取到的详情内容无效');
-      return toSearchResult({ ...item, vod_id: id }, apiSite);
+      throwIfAborted(signal);
+      let apiError: unknown;
+      try {
+        const data = JSON.parse(text) as ApiSearchResponse;
+        const items = Array.isArray(data?.list) ? data.list : [];
+        const exactMatch = items.find(
+          (entry) =>
+            entry &&
+            entry.vod_id !== undefined &&
+            entry.vod_id !== null &&
+            String(entry.vod_id) === id &&
+            typeof entry.vod_name === 'string'
+        );
+        // Only an unambiguous single result may omit its ID. Never relabel an
+        // explicitly different title or guess among several unidentified items.
+        const single = items.length === 1 ? items[0] : undefined;
+        const unidentifiedSingle =
+          single &&
+          (single.vod_id === undefined || single.vod_id === null) &&
+          typeof single.vod_name === 'string'
+            ? single
+            : undefined;
+        const item = exactMatch || unidentifiedSingle;
+        if (!item) throw new Error('获取到的详情内容无效');
+        const result = toSearchResult({ ...item, vod_id: id }, apiSite);
+        if (result.episodes.length) return result;
+        apiError = new Error('详情未提供可播放地址，请尝试其他来源');
+      } catch (error) {
+        apiError = error;
+      }
+      // Some legacy sources need HTML extraction. Prefer their configured JSON
+      // API so a working feed is not blocked by a verification page on the website.
+      if (apiSite.detail) return handleSpecialSourceDetail(id, apiSite, signal);
+      throw apiError;
     },
     { signal: options.signal, ttl: (result) => metadataCacheTtl([result]) }
   );
@@ -203,6 +239,8 @@ async function handleSpecialSourceDetail(
     signal
   );
   const playSource = parseHlsUrlsFromText(html);
+  if (!playSource.episodes.length)
+    throw new Error('详情页未提供可播放地址，请尝试其他来源');
   const titleMatch = html.match(/<h1[^>]*>([^<]+)<\/h1>/);
   const descMatch = html.match(
     /<div[^>]*class=["']sketch["'][^>]*>([\s\S]*?)<\/div>/

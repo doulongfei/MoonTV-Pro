@@ -15,6 +15,7 @@ jest.mock('hls.js', () => {
     static ErrorDetails = ActualHls.ErrorDetails;
     static version = ActualHls.version;
     handlers: Record<string, Array<(...args: any[]) => void>> = {};
+    inFlightFragments: Record<string, { frag: any }> = {};
     levels = [
       { height: 720, width: 1280, bitrate: 2_000_000 },
       { height: 1080, width: 1920, bitrate: 5_000_000 },
@@ -58,8 +59,10 @@ interface FakeInstance {
   recoverMediaError: jest.Mock;
   stopLoad: jest.Mock;
   startLoad: jest.Mock;
+  loadSource: jest.Mock;
   nextLevel: number;
   config: { startPosition: number };
+  inFlightFragments: Record<string, { frag: any }>;
 }
 
 const fakeHls = Hls as unknown as {
@@ -250,13 +253,381 @@ describe('usePlaybackSession lifecycle', () => {
       jest.advanceTimersByTime(4000);
       fakeHls.instances[0].emit(Hls.Events.ERROR, transientError());
       fakeHls.instances[0].emit(Hls.Events.ERROR, transientError());
-      jest.advanceTimersByTime(15999);
+      jest.advanceTimersByTime(19999);
     });
     expect(fakeHls.instances[0].startLoad).toHaveBeenCalledTimes(1);
     expect(onFailure).not.toHaveBeenCalled();
     act(() => jest.advanceTimersByTime(1));
     expect(onFailure).toHaveBeenCalledTimes(1);
     expect(result.current.status).toBe('failed');
+  });
+
+  it('does not abort a slow first fragment while playlist, key and bytes progress', () => {
+    const media = createVideo();
+    const onReady = jest.fn();
+    const onFailure = jest.fn();
+    const { result } = renderHook(() =>
+      usePlaybackSession({ preference: 'smooth' })
+    );
+    act(() => {
+      result.current.attach(media.video, 'https://video.example/a.m3u8', {
+        onReady,
+        onFailure,
+      });
+    });
+    const hls = fakeHls.instances[0];
+    act(() => {
+      hls.emit(Hls.Events.MANIFEST_LOADING);
+      jest.advanceTimersByTime(9000);
+      hls.emit(Hls.Events.MANIFEST_LOADED);
+      hls.emit(Hls.Events.KEY_LOADING);
+      jest.advanceTimersByTime(7000);
+      hls.emit(Hls.Events.KEY_LOADED);
+    });
+    const frag = {
+      type: 'main',
+      sn: 1,
+      duration: 9.7,
+      stats: {
+        loaded: 0,
+        aborted: false,
+        loading: { start: 16000, first: 16500, end: 0 },
+      },
+    };
+    act(() => hls.emit(Hls.Events.FRAG_LOADING, { frag }));
+    for (let second = 1; second <= 25; second += 1) {
+      act(() => {
+        frag.stats.loaded += 100000;
+        jest.advanceTimersByTime(1000);
+      });
+    }
+    expect(hls.stopLoad).not.toHaveBeenCalled();
+    expect(hls.startLoad).not.toHaveBeenCalled();
+    expect(result.current.metrics.faultElapsedMs).toBe(0);
+    expect(result.current.metrics.loadStage).toBe('fragment');
+    expect(result.current.metrics.requestBytes).toBe(2500000);
+    expect(onFailure).not.toHaveBeenCalled();
+    act(() => {
+      frag.stats.loading.end = performance.now();
+      hls.emit(Hls.Events.FRAG_LOADED, { frag });
+      media.loaded();
+      media.frame(0.1);
+    });
+    expect(onReady).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe('playing');
+  });
+
+  it('bounds a downloaded first fragment that never decodes or appends', () => {
+    const media = createVideo();
+    media.media.ranges = [];
+    const onFailure = jest.fn();
+    const { result } = renderHook(() =>
+      usePlaybackSession({ preference: 'smooth' })
+    );
+    act(() =>
+      result.current.attach(media.video, 'https://video.example/a.m3u8', {
+        onFailure,
+      })
+    );
+    const hls = fakeHls.instances[0];
+    const frag = {
+      type: 'main',
+      sn: 1,
+      duration: 10,
+      stats: {
+        loaded: 1_000_000,
+        aborted: false,
+        loading: { start: 0, first: 100, end: 0 },
+      },
+    };
+    act(() => {
+      hls.emit(Hls.Events.FRAG_LOADING, { frag });
+      jest.advanceTimersByTime(1000);
+      frag.stats.loading.end = performance.now();
+      hls.emit(Hls.Events.FRAG_LOADED, { frag });
+      jest.advanceTimersByTime(29999);
+    });
+    expect(hls.recoverMediaError).not.toHaveBeenCalled();
+    expect(hls.startLoad).not.toHaveBeenCalled();
+    expect(result.current.metrics.faultElapsedMs).toBe(0);
+    act(() => jest.advanceTimersByTime(1));
+    expect(hls.recoverMediaError).toHaveBeenCalledTimes(1);
+    expect(hls.startLoad).not.toHaveBeenCalled();
+    expect(result.current.status).toBe('recovering');
+    act(() => jest.advanceTimersByTime(19999));
+    expect(onFailure).not.toHaveBeenCalled();
+    act(() => jest.advanceTimersByTime(1));
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe('failed');
+    expect(hls.recoverMediaError).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for active alternate audio and subsequent media progress before first frame', () => {
+    const media = createVideo();
+    const onFailure = jest.fn();
+    const { result } = renderHook(() =>
+      usePlaybackSession({ preference: 'smooth' })
+    );
+    act(() =>
+      result.current.attach(media.video, 'https://video.example/a.m3u8', {
+        onFailure,
+      })
+    );
+    const hls = fakeHls.instances[0];
+    act(() => {
+      jest.advanceTimersByTime(1000);
+      hls.emit(Hls.Events.FRAG_LOADED, {
+        frag: {
+          type: 'main',
+          sn: 1,
+          duration: 10,
+          stats: {
+            loaded: 1_000_000,
+            loading: { start: 0, first: 100, end: 1000 },
+          },
+        },
+      });
+      jest.advanceTimersByTime(20000);
+      hls.emit(Hls.Events.KEY_LOADING);
+      jest.advanceTimersByTime(9000);
+      hls.emit(Hls.Events.KEY_LOADED);
+    });
+    const audio = {
+      type: 'audio',
+      sn: 1,
+      stats: {
+        loaded: 0,
+        aborted: false,
+        loading: { start: 30000, first: 30500, end: 0 },
+      },
+    };
+    act(() => {
+      hls.inFlightFragments.audio = { frag: audio };
+      hls.emit(Hls.Events.FRAG_LOADING, { frag: audio });
+    });
+    for (let second = 0; second < 40; second += 1) {
+      act(() => {
+        audio.stats.loaded += 1000;
+        jest.advanceTimersByTime(1000);
+      });
+    }
+    act(() => {
+      audio.stats.loading.end = performance.now();
+      hls.emit(Hls.Events.FRAG_LOADED, { frag: audio });
+      jest.advanceTimersByTime(29000);
+      hls.emit(Hls.Events.FRAG_PARSED);
+      jest.advanceTimersByTime(29000);
+      hls.emit(Hls.Events.BUFFER_APPENDED);
+      jest.advanceTimersByTime(29000);
+    });
+    expect(hls.recoverMediaError).not.toHaveBeenCalled();
+    expect(hls.stopLoad).not.toHaveBeenCalled();
+    expect(result.current.metrics.faultElapsedMs).toBe(0);
+    expect(onFailure).not.toHaveBeenCalled();
+    act(() => {
+      media.loaded();
+      media.frame(0.1);
+    });
+    expect(result.current.status).toBe('playing');
+  });
+
+  it('pauses an initial media fault while its one recovery downloads and keeps the spent budget', () => {
+    const media = createVideo();
+    media.media.ranges = [];
+    const onFailure = jest.fn();
+    const { result } = renderHook(() =>
+      usePlaybackSession({ preference: 'smooth' })
+    );
+    act(() =>
+      result.current.attach(media.video, 'https://video.example/a.m3u8', {
+        onFailure,
+      })
+    );
+    const hls = fakeHls.instances[0];
+    const frag = {
+      type: 'main',
+      sn: 1,
+      duration: 10,
+      stats: {
+        loaded: 1_000_000,
+        aborted: false,
+        loading: { start: 0, first: 100, end: 1000 },
+      },
+    };
+    act(() => {
+      jest.advanceTimersByTime(1000);
+      hls.emit(Hls.Events.FRAG_LOADED, { frag });
+      jest.advanceTimersByTime(30000);
+      jest.advanceTimersByTime(10000);
+      frag.stats = {
+        loaded: 0,
+        aborted: false,
+        loading: { start: 41000, first: 41500, end: 0 },
+      };
+      hls.emit(Hls.Events.FRAG_LOADING, { frag });
+    });
+    expect(hls.recoverMediaError).toHaveBeenCalledTimes(1);
+    for (let second = 0; second < 30; second += 1) {
+      act(() => {
+        frag.stats.loaded += 1000;
+        jest.advanceTimersByTime(1000);
+      });
+    }
+    expect(onFailure).not.toHaveBeenCalled();
+    expect(result.current.metrics.faultElapsedMs).toBe(10500);
+    act(() => {
+      frag.stats.loading.end = performance.now();
+      hls.emit(Hls.Events.FRAG_LOADED, { frag });
+      jest.advanceTimersByTime(30000);
+      jest.advanceTimersByTime(9499);
+    });
+    expect(onFailure).not.toHaveBeenCalled();
+    act(() => jest.advanceTimersByTime(1));
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe('failed');
+    expect(hls.recoverMediaError).toHaveBeenCalledTimes(1);
+    expect(hls.startLoad).not.toHaveBeenCalled();
+  });
+
+  it('lets an internal timeout retry receive a slow fragment without a second abort', () => {
+    const media = createVideo();
+    const onFailure = jest.fn();
+    const { result } = renderHook(() =>
+      usePlaybackSession({ preference: 'smooth' })
+    );
+    act(() =>
+      result.current.attach(media.video, 'https://video.example/a.m3u8', {
+        onFailure,
+      })
+    );
+    const hls = fakeHls.instances[0];
+    act(() => {
+      jest.advanceTimersByTime(10000);
+      hls.emit(Hls.Events.ERROR, {
+        ...transientError(),
+        fatal: false,
+        details: Hls.ErrorDetails.FRAG_LOAD_TIMEOUT,
+        error: new Error('https://video.example/private?token=do-not-copy'),
+      });
+    });
+    const frag = {
+      type: 'main',
+      sn: 1,
+      duration: 10,
+      stats: {
+        loaded: 0,
+        aborted: false,
+        loading: { start: 10000, first: 12500, end: 0 },
+      },
+    };
+    act(() => {
+      hls.emit(Hls.Events.FRAG_LOADING, { frag });
+      jest.advanceTimersByTime(2500);
+    });
+    for (let second = 1; second <= 25; second += 1) {
+      act(() => {
+        frag.stats.loaded += 100000;
+        jest.advanceTimersByTime(1000);
+      });
+    }
+    expect(hls.startLoad).not.toHaveBeenCalled();
+    expect(hls.stopLoad).not.toHaveBeenCalled();
+    expect(onFailure).not.toHaveBeenCalled();
+    expect(result.current.metrics.lastError).toMatchObject({
+      details: Hls.ErrorDetails.FRAG_LOAD_TIMEOUT,
+      fatal: false,
+      httpStatus: null,
+    });
+    expect(result.current.exportDiagnostics()).not.toContain('do-not-copy');
+    act(() => {
+      frag.stats.loading.end = performance.now();
+      hls.emit(Hls.Events.FRAG_LOADED, { frag });
+      media.loaded();
+      media.frame(0.1);
+    });
+    expect(result.current.status).toBe('playing');
+  });
+
+  it('still bounds an actual playback stall after confirming network inactivity', () => {
+    const media = createVideo();
+    const onFailure = jest.fn();
+    const { result } = renderHook(() =>
+      usePlaybackSession({ preference: 'smooth' })
+    );
+    act(() => {
+      result.current.attach(media.video, 'https://video.example/a.m3u8', {
+        onFailure,
+      });
+      media.loaded();
+      media.frame(0.1);
+      media.media.ranges = [];
+      media.dispatch('waiting');
+      jest.advanceTimersByTime(29999);
+    });
+    expect(fakeHls.instances[0].startLoad).toHaveBeenCalledTimes(1);
+    expect(onFailure).not.toHaveBeenCalled();
+    act(() => jest.advanceTimersByTime(1));
+    expect(result.current.status).toBe('failed');
+    expect(onFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it('recognizes byte progress when HLS retries the same Fragment with new stats', () => {
+    const media = createVideo();
+    const onFailure = jest.fn();
+    const { result } = renderHook(() =>
+      usePlaybackSession({ preference: 'smooth' })
+    );
+    act(() =>
+      result.current.attach(media.video, 'https://video.example/a.m3u8', {
+        onFailure,
+      })
+    );
+    const hls = fakeHls.instances[0];
+    const frag = {
+      type: 'main',
+      sn: 1,
+      duration: 10,
+      stats: {
+        loaded: 1_000_000,
+        aborted: false,
+        loading: { start: 0, first: 100, end: 0 },
+      },
+    };
+    act(() => {
+      hls.emit(Hls.Events.FRAG_LOADING, { frag });
+      jest.advanceTimersByTime(1000);
+      hls.emit(Hls.Events.ERROR, { ...transientError(), fatal: false });
+      frag.stats = {
+        loaded: 0,
+        aborted: false,
+        loading: { start: 1000, first: 1500, end: 0 },
+      };
+      hls.emit(Hls.Events.FRAG_LOADING, { frag });
+    });
+    for (let second = 1; second <= 25; second += 1) {
+      act(() => {
+        frag.stats.loaded += 5000;
+        jest.advanceTimersByTime(1000);
+      });
+    }
+    expect(hls.stopLoad).not.toHaveBeenCalled();
+    expect(hls.startLoad).not.toHaveBeenCalled();
+    expect(onFailure).not.toHaveBeenCalled();
+    expect(result.current.metrics.requestBytes).toBe(125000);
+  });
+
+  it('does not reload the manifest when media recovery re-attaches the element', () => {
+    const media = createVideo();
+    const { result } = renderHook(() =>
+      usePlaybackSession({ preference: 'smooth' })
+    );
+    act(() =>
+      result.current.attach(media.video, 'https://video.example/a.m3u8')
+    );
+    const hls = fakeHls.instances[0];
+    expect(hls.loadSource).toHaveBeenCalledTimes(1);
+    act(() => hls.emit(Hls.Events.MEDIA_ATTACHED));
+    expect(hls.loadSource).toHaveBeenCalledTimes(1);
   });
 
   it('excludes startup, pause and seek from rebuffer counts', () => {
@@ -491,6 +862,48 @@ describe('usePlaybackSession lifecycle', () => {
     expect(result.current.state.engine).toBe('native');
     expect(result.current.status).toBe('paused');
     expect(result.current.state.error).toBeNull();
+  });
+
+  it('allows slow native startup progress but bounds a completely idle native load', () => {
+    fakeHls.isSupported.mockReturnValue(false);
+    const slow = createVideo();
+    const idle = createVideo();
+    const onFailure = jest.fn();
+    const { result } = renderHook(() =>
+      usePlaybackSession({ preference: 'smooth' })
+    );
+    act(() =>
+      result.current.attach(slow.video, 'https://video.example/slow.m3u8', {
+        onFailure,
+      })
+    );
+    for (let period = 0; period < 12; period += 1) {
+      act(() => {
+        jest.advanceTimersByTime(5000);
+        slow.dispatch('progress');
+      });
+    }
+    expect(slow.video.load).toHaveBeenCalledTimes(1);
+    expect(result.current.metrics.faultElapsedMs).toBe(0);
+    expect(onFailure).not.toHaveBeenCalled();
+    act(() => {
+      slow.loaded();
+      slow.frame(0.1);
+    });
+    expect(result.current.status).toBe('playing');
+    act(() => {
+      result.current.attach(idle.video, 'https://video.example/idle.m3u8', {
+        onFailure,
+      });
+      jest.advanceTimersByTime(29999);
+    });
+    expect(idle.video.load).toHaveBeenCalledTimes(1);
+    act(() => jest.advanceTimersByTime(1));
+    expect(idle.video.load).toHaveBeenCalledTimes(2);
+    expect(result.current.status).toBe('recovering');
+    act(() => jest.advanceTimersByTime(20000));
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe('failed');
   });
 
   it('copies diagnostic measurements without exposing signed stream URLs', () => {
