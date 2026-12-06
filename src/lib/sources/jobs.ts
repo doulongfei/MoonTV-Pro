@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 
 import { RECOMMENDED_SOURCES } from '@/lib/recommended_sources';
 
-import { unsupportedSourceReason } from './capability';
+import { analyzeImportedSourceCompatibility } from './capability';
 import { diagnoseSource } from './diagnostics';
 import {
   classifyEntry,
+  findMatchingSourceCandidate,
   mergeOrigins,
   parseSourceInput,
   sameEndpoint,
@@ -85,7 +86,8 @@ function targets(
       .filter(
         (source) =>
           source.state !== 'archived' &&
-          !unsupportedSourceReason(source.api) &&
+          analyzeImportedSourceCompatibility(source.api, source.importMetadata)
+            .supported &&
           (!selected || keys?.includes(source.key))
       )
       .map(
@@ -100,7 +102,10 @@ function targets(
       .filter(
         (candidate) =>
           candidate.protocol &&
-          !unsupportedSourceReason(candidate.api) &&
+          analyzeImportedSourceCompatibility(
+            candidate.api,
+            candidate.importMetadata
+          ).supported &&
           !['ignored', 'connected', 'unsupported'].includes(candidate.state) &&
           candidates?.includes(candidate.id)
       )
@@ -335,8 +340,13 @@ export async function processSourceJob(jobId: string): Promise<void> {
         job.type === 'check' &&
         checkedRecord &&
         checkedRecord.version === claim.version &&
-        !unsupportedSourceReason(checkedRecord.api) &&
-        !['archived', 'ignored', 'connected'].includes(checkedRecord.state);
+        analyzeImportedSourceCompatibility(
+          checkedRecord.api,
+          checkedRecord.importMetadata
+        ).supported &&
+        !['archived', 'ignored', 'connected', 'unsupported'].includes(
+          checkedRecord.state
+        );
       if (
         countCheck &&
         catalog.usage.checks >= catalog.settings.dailyCheckLimit
@@ -374,12 +384,20 @@ export async function processSourceJob(jobId: string): Promise<void> {
       if (
         !source ||
         source.version !== target.version ||
-        ['archived', 'ignored', 'connected'].includes(source.state)
+        ['archived', 'ignored', 'connected', 'unsupported'].includes(
+          source.state
+        )
       )
         skipped = '来源状态或地址已变化，跳过旧检查';
-      else if (unsupportedSourceReason(source.api))
-        skipped = `接口不兼容：${unsupportedSourceReason(source.api)}`;
-      else diagnostic = await diagnoseSource(source);
+      else {
+        const compatibility = analyzeImportedSourceCompatibility(
+          source.api,
+          source.importMetadata
+        );
+        if (!compatibility.supported)
+          skipped = `${compatibility.title}：${compatibility.description}`;
+        else diagnostic = await diagnoseSource(source);
+      }
     } else if (target.id === 'builtin-directory') {
       discovered = parseSourceInput(JSON.stringify(RECOMMENDED_SOURCES));
     } else {
@@ -431,7 +449,11 @@ export async function processSourceJob(jobId: string): Promise<void> {
         if (
           !source ||
           source.version !== target.version ||
-          ['archived', 'ignored', 'connected'].includes(source.state)
+          ['archived', 'ignored', 'connected', 'unsupported'].includes(
+            source.state
+          ) ||
+          !analyzeImportedSourceCompatibility(source.api, source.importMetadata)
+            .supported
         ) {
           status = 'skipped';
           message = '来源已变化，检查结果未覆盖新配置';
@@ -507,6 +529,7 @@ export async function processSourceJob(jobId: string): Promise<void> {
           resetBudget(catalog);
           let count = 0;
           let deferred = 0;
+          const seenCandidateIds = new Set<string>();
           const baseOrigin = {
             kind:
               target.id === 'builtin-directory'
@@ -521,9 +544,12 @@ export async function processSourceJob(jobId: string): Promise<void> {
           for (const entry of discovered) {
             const origin = { ...baseOrigin, sourceName: entry.name };
             const classified = classifyEntry(entry, catalog);
-            const known = catalog.candidates.some((candidate) =>
-              sameEndpoint(candidate.api, entry.api)
+            const existingCandidate = findMatchingSourceCandidate(
+              catalog,
+              classified
             );
+            const known = !!existingCandidate;
+            if (existingCandidate) seenCandidateIds.add(existingCandidate.id);
             if (classified.kind === 'duplicate') {
               const source = catalog.sources.find(
                 (item) => item.key === classified.existingKey
@@ -542,6 +568,7 @@ export async function processSourceJob(jobId: string): Promise<void> {
               continue;
             }
             const candidate = upsertCandidate(catalog, classified, origin, now);
+            if (candidate) seenCandidateIds.add(candidate.id);
             if (candidate && !known) {
               count++;
               catalog.usage.discovered++;
@@ -553,7 +580,11 @@ export async function processSourceJob(jobId: string): Promise<void> {
           if (channel) {
             for (const record of [...catalog.sources, ...catalog.candidates]) {
               if (
-                discovered.some((entry) => sameEndpoint(entry.api, record.api))
+                'id' in record
+                  ? seenCandidateIds.has(record.id)
+                  : discovered.some((entry) =>
+                      sameEndpoint(entry.api, record.api)
+                    )
               )
                 continue;
               record.origins.forEach((origin) => {
@@ -621,7 +652,10 @@ async function scheduleCandidateChecks(): Promise<void> {
       const candidates = draft.candidates.filter(
         (candidate) =>
           candidate.protocol &&
-          !unsupportedSourceReason(candidate.api) &&
+          analyzeImportedSourceCompatibility(
+            candidate.api,
+            candidate.importMetadata
+          ).supported &&
           ['pending', 'failed', 'ready'].includes(candidate.state) &&
           (!candidate.diagnostic || candidate.diagnostic.expiresAt < Date.now())
       );

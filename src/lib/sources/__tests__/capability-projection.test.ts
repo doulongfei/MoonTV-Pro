@@ -7,7 +7,12 @@ import {
 import { getStorage } from '@/lib/db';
 
 import { getSourceCatalog, initialSourceCatalog } from '../repository';
-import type { ManagedSource, SourceCatalog } from '../types';
+import type {
+  ManagedSource,
+  SourceCandidate,
+  SourceCatalog,
+  SourceDiagnostic,
+} from '../types';
 
 jest.mock('@/lib/db', () => ({ getStorage: jest.fn() }));
 jest.mock('@/lib/runtime', () => ({ api_site: {}, cache_time: 60 }));
@@ -123,7 +128,8 @@ it('applies the same capability projection during initial migration without chan
     expect.objectContaining({
       key: 'paused-key',
       state: 'paused',
-      unsupportedReason: expect.any(String),
+      protocol: 'maccms-xml',
+      compatibility: expect.objectContaining({ supported: true }),
     }),
   ]);
   expect(cas).not.toHaveBeenCalled();
@@ -140,6 +146,7 @@ it('searches only compatible active sources while retaining unknown HTTP endpoin
     ])
   );
   expect((await getAvailableApiSites()).map((site) => site.key)).toEqual([
+    'xml',
     'unknown',
   ]);
   expect(await getDetailApiSite('paused')).toMatchObject({
@@ -155,4 +162,123 @@ it('searches only compatible active sources while retaining unknown HTTP endpoin
       ],
     } as never).map((site) => site.key)
   ).toEqual(['unknown']);
+});
+
+it('reopens only previously unsupported XML candidates without writing or undoing ignored/connected decisions', async () => {
+  const stored = catalog([]);
+  const candidate = (
+    id: string,
+    state: SourceCandidate['state'],
+    api = 'https://api.example/vod?at=xml'
+  ): SourceCandidate => ({
+    id,
+    name: id,
+    api,
+    state,
+    version: 4,
+    origins: [],
+    firstSeenAt: 1,
+    lastSeenAt: 2,
+    updatedAt: 3,
+  });
+  stored.candidates = [
+    candidate('xml', 'unsupported'),
+    candidate('ignored', 'ignored'),
+    candidate('connected', 'connected'),
+    {
+      ...candidate('typed-spider', 'unsupported'),
+      importMetadata: { type: 3 },
+    },
+    candidate('unknown-http', 'unsupported', 'https://api.example/unknown'),
+  ];
+  stored.candidates.forEach(Object.freeze);
+  Object.freeze(stored.candidates);
+  Object.freeze(stored);
+  read.mockResolvedValue(stored);
+
+  const projected = await getSourceCatalog();
+  expect(projected.candidates.map((entry) => entry.state)).toEqual([
+    'pending',
+    'ignored',
+    'connected',
+    'unsupported',
+    'unsupported',
+  ]);
+  expect(projected.candidates[0]).toMatchObject({
+    id: 'xml',
+    version: 4,
+    updatedAt: 3,
+    protocol: 'maccms-xml',
+    compatibility: { supported: true },
+  });
+  expect(projected.candidates[3]).toMatchObject({
+    compatibility: { kind: 'tvbox-spider', supported: false },
+    importMetadata: { type: 3 },
+  });
+  expect(projected).toMatchObject({ schemaRevision: 7, revision: 3 });
+  expect(stored.candidates[0].state).toBe('unsupported');
+  expect(stored.candidates[0]).not.toHaveProperty('compatibility');
+  expect(cas).not.toHaveBeenCalled();
+});
+
+it('uses the observed protocol only while evidence still belongs to the current version and has not expired', async () => {
+  const evidence: SourceDiagnostic = {
+    version: 2,
+    status: 'passed',
+    protocol: 'maccms-xml',
+    checkedAt: Date.now(),
+    expiresAt: Date.now() + 60000,
+    vantage: 'server',
+    stages: [],
+    message: '协议已验证',
+    sampleCount: 1,
+    playbackVerified: false,
+  };
+  const stored = catalog([
+    {
+      ...source('observed', 'https://api.example/unknown'),
+      diagnostic: evidence,
+    },
+    {
+      ...source('expired', 'https://api.example/unknown'),
+      diagnostic: { ...evidence, expiresAt: 1 },
+    },
+    {
+      ...source('changed', 'https://api.example/unknown'),
+      diagnostic: { ...evidence, version: 1 },
+    },
+    {
+      ...source('actual-json', 'https://api.example/vod?at=xml'),
+      diagnostic: { ...evidence, protocol: 'maccms-json' },
+    },
+  ]);
+  stored.candidates = [
+    {
+      id: 'checked-candidate',
+      name: 'Checked',
+      api: 'https://api.example/unknown',
+      state: 'ready',
+      version: 2,
+      origins: [],
+      firstSeenAt: 1,
+      lastSeenAt: 1,
+      updatedAt: 1,
+      diagnostic: evidence,
+    },
+  ];
+  read.mockResolvedValue(stored);
+  const projected = await getSourceCatalog();
+  expect(projected.sources.map((entry) => entry.protocol)).toEqual([
+    'maccms-xml',
+    'maccms-json',
+    'maccms-json',
+    'maccms-json',
+  ]);
+  expect(projected.candidates[0]).toMatchObject({
+    state: 'ready',
+    protocol: 'maccms-xml',
+    version: 2,
+  });
+  expect(stored.sources[0].protocol).toBe('maccms-json');
+  expect(cas).not.toHaveBeenCalled();
 });

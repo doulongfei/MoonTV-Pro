@@ -3,10 +3,11 @@
 import { classifyEntry, endpointIdentity, parseSourceInput } from '../model';
 import { getSourceCatalog, mutateSourceCatalog } from '../repository';
 import { applySourceCommand, previewImport } from '../service';
-import type { SourceCatalog, SourceCommand } from '../types';
+import type { SourceCandidate, SourceCatalog, SourceCommand } from '../types';
 
 let mockDocument: SourceCatalog | null = null;
 let mockWrites = 0;
+const mockFeed = jest.fn();
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 jest.mock('@/lib/config', () => ({
   getLegacySourceConfig: jest.fn(async () => [
@@ -51,6 +52,10 @@ jest.mock('@/lib/db', () => ({
     },
   }),
 }));
+jest.mock('../safe-fetch', () => ({
+  ...jest.requireActual('../safe-fetch'),
+  safeFetchText: (...args: unknown[]) => mockFeed(...args),
+}));
 let seq = 0;
 const command = (value: SourceCommand): SourceCommand => ({
   operationId: `operation-${++seq}`,
@@ -62,8 +67,41 @@ beforeEach(() => {
   process.env.NEXT_PUBLIC_STORAGE_TYPE = 'redis';
   mockDocument = null;
   mockWrites = 0;
+  mockFeed.mockReset();
   seq = 0;
 });
+
+async function seedLegacyHttpCandidate(
+  overrides: Partial<SourceCandidate> = {}
+) {
+  await getSourceCatalog();
+  await mutateSourceCatalog((catalog) => {
+    catalog.candidates.push({
+      id: 'legacy-http',
+      name: '原有候选',
+      api: 'https://legacy-reimport.example.com/api',
+      state: 'unsupported',
+      version: 4,
+      origins: [],
+      firstSeenAt: 1,
+      lastSeenAt: 1,
+      updatedAt: 1,
+      diagnostic: {
+        version: 4,
+        status: 'passed',
+        checkedAt: Date.now(),
+        expiresAt: Date.now() + 60000,
+        vantage: 'server',
+        protocol: 'maccms-json',
+        stages: [],
+        message: '旧检查结果',
+        sampleCount: 1,
+        playbackVerified: false,
+      },
+      ...overrides,
+    });
+  });
+}
 
 test('migrates existing keys and disabled intent exactly once, without sharing snapshots', async () => {
   const first = await getSourceCatalog();
@@ -126,12 +164,19 @@ test('preview includes archived duplicates and stages address changes instead of
   expect(preview.sources[1].name).toBe('原有暂停');
 });
 
-test('explicit XML and encoded JAR endpoints remain unsupported in imports and old candidate previews', async () => {
+test('explicit XML can be previewed while encoded JAR and script endpoints remain unsupported', async () => {
   const catalog = await getSourceCatalog();
   for (const api of [
     'https://video.example.com/api?at=xml',
     'https://video.example.com/feed.xml',
+  ]) {
+    const entry = parseSourceInput(api)[0];
+    expect(entry).toMatchObject({ kind: 'new', protocol: 'maccms-xml' });
+    expect(classifyEntry(entry, catalog).kind).toBe('new');
+  }
+  for (const api of [
     'https://video.example.com/spider%2Ejar?version=2',
+    'https://video.example.com/crawler.js?version=2',
   ]) {
     const entry = parseSourceInput(api)[0];
     expect(entry.kind).toBe('unsupported');
@@ -142,6 +187,263 @@ test('explicit XML and encoded JAR endpoints remain unsupported in imports and o
   expect(
     parseSourceInput('https://video.example.com/unknown-api')[0].kind
   ).toBe('new');
+});
+
+test('TVBox type0 and type1 retain their format hints while type3 and ext remain nonexecutable', async () => {
+  await getSourceCatalog();
+  const preview = await previewImport(
+    command({
+      action: 'preview',
+      format: 'text',
+      input: JSON.stringify({
+        sites: [
+          { key: 'xml', api: 'https://xml.example.com/api', type: 0 },
+          { key: 'json', api: 'https://json.example.com/api', type: '1' },
+          {
+            key: 'spider',
+            api: 'https://spider.example.com/api?at=xml',
+            type: 3,
+            ext: { api: 'https://do-not-guess.example.com/api' },
+          },
+        ],
+      }),
+    }),
+    'admin'
+  );
+  expect(preview.plans[0].entries.map((entry) => entry.kind)).toEqual([
+    'new',
+    'new',
+    'unsupported',
+  ]);
+  expect(preview.candidates[0]).toMatchObject({
+    protocol: 'maccms-xml',
+    importMetadata: { type: 0 },
+  });
+  expect(preview.candidates[1]).toMatchObject({
+    protocol: 'maccms-json',
+    importMetadata: { type: '1' },
+  });
+  expect(preview.candidates[2]).toMatchObject({
+    state: 'unsupported',
+    api: 'https://spider.example.com/api?at=xml',
+    importMetadata: { type: 3 },
+    compatibility: { supported: false },
+  });
+  expect(preview.candidates[2]).not.toHaveProperty('ext');
+  const plan = preview.plans[0];
+  const committed = await applySourceCommand(
+    command({
+      action: 'commit',
+      planId: plan.id,
+      entryIds: [plan.entries[0].entryId],
+      state: 'paused',
+    }),
+    'admin'
+  );
+  expect(
+    committed.sources.find((source) => source.key === 'xml')
+  ).toMatchObject({
+    protocol: 'maccms-xml',
+    importMetadata: { type: 0 },
+    state: 'paused',
+  });
+});
+
+test('same crawler identifier retains separate original entries and reimport does not undo an ignored decision', async () => {
+  await getSourceCatalog();
+  const input = JSON.stringify({
+    sites: [
+      { key: 'a', name: '原站 A', api: 'csp_Shared', type: 3 },
+      { key: 'b', name: '原站 B', api: 'csp_Shared', type: 3 },
+    ],
+  });
+  let preview = await previewImport(
+    command({ action: 'preview', format: 'text', input }),
+    'admin'
+  );
+  expect(preview.candidates).toHaveLength(2);
+  const firstId = preview.candidates[0].id;
+  await mutateSourceCatalog((catalog) => {
+    catalog.candidates[0].state = 'ignored';
+  });
+  preview = await previewImport(
+    command({ action: 'preview', format: 'text', input }),
+    'admin'
+  );
+  expect(preview.candidates).toHaveLength(2);
+  expect(preview.candidates[0]).toMatchObject({
+    id: firstId,
+    state: 'ignored',
+    suggestedKey: 'a',
+  });
+});
+
+test.each([0, 1])(
+  'manual type %s reimport repairs an ambiguous legacy candidate and requires new evidence before activation',
+  async (type) => {
+    await seedLegacyHttpCandidate();
+    const preview = await previewImport(
+      command({
+        action: 'preview',
+        format: 'text',
+        input: JSON.stringify({
+          sites: [
+            {
+              name: '原有候选',
+              api: 'https://legacy-reimport.example.com/api',
+              type,
+            },
+          ],
+        }),
+      }),
+      'admin'
+    );
+    expect(preview.candidates).toHaveLength(1);
+    expect(preview.candidates[0]).toMatchObject({
+      id: 'legacy-http',
+      state: 'pending',
+      version: 5,
+      importMetadata: { type },
+      protocol: type === 0 ? 'maccms-xml' : 'maccms-json',
+    });
+    expect(preview.candidates[0].diagnostic).toBeUndefined();
+    const plan = preview.plans[preview.plans.length - 1];
+    const entry = plan.entries[0];
+    expect(entry).toMatchObject({
+      kind: 'new',
+      candidateId: 'legacy-http',
+      candidateVersion: 5,
+    });
+    await expect(
+      applySourceCommand(
+        command({
+          action: 'commit',
+          planId: plan.id,
+          entryIds: [entry.entryId],
+          state: 'active',
+        }),
+        'admin'
+      )
+    ).rejects.toMatchObject({ code: 'CHECK_REQUIRED' });
+    const committed = await applySourceCommand(
+      command({
+        action: 'commit',
+        planId: plan.id,
+        entryIds: [entry.entryId],
+        state: 'paused',
+      }),
+      'admin'
+    );
+    expect(
+      committed.sources.find((source) => source.api === entry.api)
+    ).toMatchObject({
+      state: 'paused',
+      requiresCheck: true,
+      importMetadata: { type },
+      protocol: type === 0 ? 'maccms-xml' : 'maccms-json',
+    });
+  }
+);
+
+test.each(['ignored', 'connected'] as const)(
+  'manual type0 reimport preserves a %s candidate decision',
+  async (state) => {
+    await seedLegacyHttpCandidate({ state });
+    const preview = await previewImport(
+      command({
+        action: 'preview',
+        format: 'text',
+        input: JSON.stringify({
+          sites: [
+            {
+              name: '原有候选',
+              api: 'https://legacy-reimport.example.com/api',
+              type: 0,
+            },
+          ],
+        }),
+      }),
+      'admin'
+    );
+    expect(preview.candidates).toHaveLength(1);
+    expect(preview.candidates[0]).toMatchObject({
+      id: 'legacy-http',
+      state,
+      version: 4,
+    });
+    expect(preview.candidates[0].importMetadata).toBeUndefined();
+  }
+);
+
+test('a subscription type0 hint cannot repair an unsupported candidate on the administrator’s behalf', async () => {
+  await seedLegacyHttpCandidate();
+  mockFeed.mockResolvedValue({
+    text: JSON.stringify({
+      sites: [
+        {
+          name: '原有候选',
+          api: 'https://legacy-reimport.example.com/api',
+          type: 0,
+        },
+      ],
+    }),
+  });
+  const preview = await previewImport(
+    command({
+      action: 'preview',
+      format: 'subscription',
+      input: 'https://subscription.example.com/catalog.json',
+    }),
+    'admin'
+  );
+  expect(preview.candidates[0]).toMatchObject({
+    id: 'legacy-http',
+    state: 'unsupported',
+    version: 4,
+  });
+  expect(preview.candidates[0].importMetadata).toBeUndefined();
+});
+
+test('manual reimport does not overwrite a conflicting retained type hint', async () => {
+  await seedLegacyHttpCandidate({ importMetadata: { type: 1 } });
+  const preview = await previewImport(
+    command({
+      action: 'preview',
+      format: 'text',
+      input: JSON.stringify({
+        sites: [
+          {
+            name: '原有候选',
+            api: 'https://legacy-reimport.example.com/api',
+            type: 0,
+          },
+        ],
+      }),
+    }),
+    'admin'
+  );
+  expect(preview.candidates).toHaveLength(1);
+  expect(preview.candidates[0]).toMatchObject({
+    id: 'legacy-http',
+    state: 'unsupported',
+    version: 4,
+    importMetadata: { type: 1 },
+  });
+});
+
+test('accepts the full 266-entry input and bounds larger imports at 500 entries', () => {
+  const rows = Array.from({ length: 501 }, (_, index) => ({
+    key: `key-${index}`,
+    name: `Source ${index}`,
+    api: `https://api.example.com/vod/${index}`,
+  }));
+  expect(parseSourceInput(JSON.stringify(rows.slice(0, 266)))).toHaveLength(
+    266
+  );
+  expect(parseSourceInput(JSON.stringify(rows.slice(0, 500)))).toHaveLength(
+    500
+  );
+  expect(() => parseSourceInput(JSON.stringify(rows))).toThrow('500');
 });
 
 test('commit requires current passed evidence for active, allows paused, and replay is idempotent', async () => {

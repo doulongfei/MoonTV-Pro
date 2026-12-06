@@ -57,6 +57,72 @@ describe('downstream metadata boundary', () => {
     global.fetch = originalFetch;
   });
 
+  it('searches and reads XML detail through the same group/URL contract without rewriting configured format parameters', async () => {
+    const signed = 'https://a.example/1.m3u8?token=A%2FB%26C&amp;literal=1&n=2';
+    const xml = `<rss><list pagecount="2"><video><id>123</id><name>XML 影片</name><year>2026</year><dl>
+      <dd flag="主线">第1集$https://a.example/1.m3u8?token=A%2FB%26C&amp;amp;literal=1&amp;n=2</dd>
+      <dd from="备用"><![CDATA[第1集$https://b.example/1.m3u8?sig=keep%2Bthis&amp;literal=2]]></dd>
+      </dl></video></list></rss>`;
+    global.fetch = jest.fn(
+      async () => ({ ok: true, text: async () => xml } as Response)
+    );
+    const xmlSite = { ...site, api: `${site.api}?at=xml&token=keep%2Fthis` };
+    const page = await searchPageFromApi(xmlSite, 'XML test', 2, {
+      cacheScope: 'xml-roundtrip',
+    });
+    const detail = await getDetailFromApi(xmlSite, '123', {
+      cacheScope: 'xml-roundtrip',
+    });
+    expect(page.pageCount).toBe(2);
+    expect(page.results[0]).toEqual(detail);
+    expect(detail.episodes).toEqual([signed]);
+    expect(detail.play_groups?.map((group) => group.episodes[0])).toEqual([
+      signed,
+      'https://b.example/1.m3u8?sig=keep%2Bthis&amp;literal=2',
+    ]);
+    const url = new URL(String(jest.mocked(global.fetch).mock.calls[0][0]));
+    expect(url.searchParams.get('at')).toBe('xml');
+    expect(url.searchParams.get('token')).toBe('keep/this');
+    expect(url.searchParams.get('pg')).toBe('2');
+  });
+
+  it('does not reinterpret a mismatched XML film ID or a filtered unidentified multi-item response', async () => {
+    const bodies = [
+      '<video><id>other</id><name>Other</name></video>',
+      '<video><id>bad/id</id><name>Invalid</name></video><video><name>Unidentified</name></video>',
+    ];
+    for (let index = 0; index < bodies.length; index++) {
+      const body = bodies[index];
+      global.fetch = jest.fn(
+        async () =>
+          ({
+            ok: true,
+            text: async () => `<rss><list>${body}</list></rss>`,
+          } as Response)
+      );
+      await expect(
+        getDetailFromApi(site, '123', { cacheScope: `xml-identity-${index}` })
+      ).rejects.toThrow('获取到的详情内容无效');
+    }
+  });
+
+  it('stops after an unsafe XML document instead of making a configured HTML fallback request', async () => {
+    global.fetch = jest.fn(
+      async () =>
+        ({
+          ok: true,
+          text: async () =>
+            '<!DOCTYPE rss SYSTEM "https://private.invalid/entity"><rss><list/></rss>',
+        } as Response)
+    );
+    await expect(
+      getDetailFromApi({ ...site, detail: 'https://html.example' }, '123', {
+        cacheScope: 'xml-no-entity-or-fallback',
+      })
+    ).rejects.toThrow('DTD');
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('uses the same complete episode URLs and labels for search and detail', async () => {
     global.fetch = jest.fn(async () =>
       jsonResponse({ list: [item], pagecount: 1 })

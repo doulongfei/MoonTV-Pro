@@ -17,6 +17,7 @@ export async function diagnoseSource(
   let sampleTitle: string | undefined;
   let latencyMs: number | undefined;
   let sampleCount = 0;
+  let protocol: 'maccms-json' | 'maccms-xml' | undefined;
   const base = () => ({
     version: source.version,
     checkedAt,
@@ -27,6 +28,7 @@ export async function diagnoseSource(
     sampleTitle,
     latencyMs,
     playbackVerified: false as const,
+    ...(protocol ? { protocol } : {}),
   });
   try {
     const response = await safeFetchText(
@@ -42,10 +44,13 @@ export async function diagnoseSource(
     });
     stage = 'protocol';
     const listing = parseMacCmsResponse(response.text);
+    protocol = listing.format === 'xml' ? 'maccms-xml' : 'maccms-json';
     stages.push({
       stage,
       status: 'passed',
-      message: '符合 MacCMS JSON 列表格式',
+      message: `符合 MacCMS ${
+        listing.format === 'xml' ? 'XML' : 'JSON'
+      } 列表格式`,
     });
     const sample = listing.list.find(
       (item) =>
@@ -105,7 +110,9 @@ export async function diagnoseSource(
       typeof item.vod_play_url !== 'string'
     )
       throw new Error('影片详情缺少有效的集数和播放地址');
-    const play = parsePlaySources(item.vod_play_url, item.vod_play_from);
+    const play = parsePlaySources(item.vod_play_url, item.vod_play_from, {
+      decodeEntities: detail.format !== 'xml',
+    });
     const urls = (play.play_groups ?? []).flatMap((group) => group.episodes);
     if (!urls.length) throw new Error('详情没有受支持的 HTTP(S) 播放地址');
     urls.slice(0, 5).forEach((url) => validatePublicUrl(url));

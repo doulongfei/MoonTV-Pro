@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 
 import {
+  analyzeImportedSourceCompatibility,
+  analyzeSourceCompatibility,
+} from './capability';
+import {
   classifyEntry,
   cleanName,
   parseSourceInput,
@@ -31,7 +35,7 @@ function string(value: unknown, name: string, max = 200): string {
     throw new SourceRequestError(`${name}格式不正确`);
   return value.trim();
 }
-function ids(value: unknown, max = 200): string[] {
+function ids(value: unknown, max = 500): string[] {
   if (
     !Array.isArray(value) ||
     value.length > max ||
@@ -95,6 +99,9 @@ export async function previewImport(
         key: candidate.suggestedKey,
         kind: candidate.state === 'unsupported' ? 'unsupported' : 'new',
         diagnostic: candidate.diagnostic,
+        importMetadata: candidate.importMetadata,
+        compatibility: candidate.compatibility,
+        protocol: candidate.protocol,
       };
     });
   } else {
@@ -230,7 +237,7 @@ export async function applySourceCommand(
           throw new SourceRequestError('请至少选择一个来源');
         const state = validateState(command.state);
         if (state === 'archived')
-          throw new SourceRequestError('新来源只能接入为使用中或暂停推荐');
+          throw new SourceRequestError('新来源只能接入为允许推荐或暂停推荐');
         let count = 0;
         for (const id of selected) {
           const entry = plan.entries.find((row) => row.entryId === id);
@@ -313,7 +320,7 @@ export async function applySourceCommand(
         break;
       }
       case 'state': {
-        const keys = ids(command.keys);
+        const keys = ids(command.keys, 500);
         if (!keys.length) throw new SourceRequestError('请先选择来源');
         const desired = validateState(command.state);
         for (const key of keys) {
@@ -361,8 +368,16 @@ export async function applySourceCommand(
             409,
             'DUPLICATE_SOURCE'
           );
-        const changed =
-          !sameEndpoint(source.api, api) || source.detail !== detail;
+        const apiChanged = !sameEndpoint(source.api, api);
+        const reclassified =
+          !!source.importMetadata &&
+          !analyzeImportedSourceCompatibility(source.api, source.importMetadata)
+            .supported &&
+          analyzeSourceCompatibility(api).supported;
+        const changed = apiChanged || reclassified || source.detail !== detail;
+        // A manually supplied direct endpoint replaces an imported adapter hint.
+        // It must still pass a fresh check before it can be recommended.
+        if (apiChanged || reclassified) source.importMetadata = undefined;
         source.name = name;
         source.api = api;
         source.detail = detail;

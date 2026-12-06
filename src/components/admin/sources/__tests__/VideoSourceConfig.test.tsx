@@ -60,6 +60,291 @@ describe('video source workbench', () => {
     );
   });
 
+  it('shows the current inspection protocol instead of guessing JSON from an HTTP URL', async () => {
+    const data = snapshot();
+    data.catalog.sources[0].diagnostic = {
+      ...diagnostic(),
+      protocol: 'maccms-xml',
+    };
+    global.fetch = jest.fn().mockResolvedValue(response(data));
+    render(<VideoSourceConfig />);
+    fireEvent.click(await screen.findByRole('button', { name: '来源A' }));
+    expect(
+      await screen.findByText('MacCMS XML（接口检查识别）')
+    ).toBeInTheDocument();
+  });
+
+  it('defaults to supported addresses and separates many extensions, missing addresses and temporary connection errors', async () => {
+    const data = snapshot();
+    const healthy = { ...source('a'), diagnostic: diagnostic() };
+    const network = {
+      ...source('b'),
+      diagnostic: {
+        ...diagnostic(),
+        status: 'unknown' as const,
+        stages: [
+          {
+            stage: 'connection' as const,
+            status: 'unknown' as const,
+            message: '请求超时',
+          },
+        ],
+      },
+    };
+    const missing = { ...source('missing'), api: '' };
+    const extensions = Array.from({ length: 210 }, (_, index) => ({
+      ...source(`legacy${index}`),
+      api: `csp_Legacy${index}`,
+    }));
+    data.catalog.sources = [healthy, network, missing, ...extensions];
+    global.fetch = jest.fn().mockResolvedValue(response(data));
+    render(<VideoSourceConfig />);
+    expect(
+      await screen.findByRole('button', { name: '可检查接口（2）' })
+    ).toHaveAttribute('aria-pressed', 'true');
+    expect(
+      screen.getByRole('button', { name: '待处理（212）' })
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: '来源LEGACY0' })
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '来源B' })).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        '这里只按地址格式判断是否可检查，不保证搜索成功或视频可播放。管理设置与实际参与搜索分别显示。'
+      )
+    ).toBeInTheDocument();
+    const networkRow = screen
+      .getByRole('button', { name: '来源B' })
+      .closest('tr') as HTMLTableRowElement;
+    expect(within(networkRow).getByText('连接待确认')).toBeInTheDocument();
+    expect(within(networkRow).getByText('参与搜索')).toBeInTheDocument();
+    expect(
+      within(networkRow).getByRole('button', { name: '检查来源B接口' })
+    ).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: '连接待确认（1）' }));
+    expect(
+      screen.queryByRole('button', { name: /归档此范围内不支持的来源/ })
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择来源来源B' }));
+    fireEvent.click(screen.getByRole('button', { name: '地址待处理（1）' }));
+    expect(
+      screen.queryByRole('button', { name: '检查所选' })
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '来源MISSING' }));
+    const dialog = await screen.findByRole('dialog', { name: '来源MISSING' });
+    expect(
+      within(dialog).getByRole('heading', { name: '缺少接口地址' })
+    ).toBeInTheDocument();
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: '补充接口地址' })
+    );
+    expect(screen.getByLabelText('接口地址（修改为兼容接口地址）')).toHaveValue(
+      ''
+    );
+    expect(
+      (global.fetch as jest.Mock).mock.calls.every(
+        ([, init]) => init.method === 'GET'
+      )
+    ).toBe(true);
+  });
+
+  it('respects an imported TVBox type even when its address is HTTP', async () => {
+    const data = snapshot();
+    data.catalog.sources[0] = { ...source('a'), importMetadata: { type: 3 } };
+    global.fetch = jest.fn().mockResolvedValue(response(data));
+    render(<VideoSourceConfig />);
+    expect(
+      await screen.findByRole('button', { name: '可检查接口（1）' })
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: '来源A' })
+    ).not.toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole('button', { name: 'TVBox / 脚本扩展（1）' })
+    );
+    expect(screen.getByRole('button', { name: '来源A' })).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: '检查来源A接口' })
+    ).toBeDisabled();
+    expect(screen.getByText('暂不参与搜索')).toBeInTheDocument();
+  });
+
+  it('looks for replacements only in discovery and keeps the original identity untouched', async () => {
+    const data = snapshot();
+    data.catalog.sources[0] = { ...source('a'), api: 'csp_Original' };
+    data.catalog.candidates = [candidate()];
+    global.fetch = jest.fn().mockResolvedValue(response(data));
+    render(<VideoSourceConfig />);
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'TVBox / 脚本扩展（1）' })
+    );
+    fireEvent.click(screen.getByRole('button', { name: '来源A' }));
+    fireEvent.click(
+      await screen.findByRole('button', { name: '去发现查找替代' })
+    );
+    expect(screen.getByRole('tab', { name: '发现' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
+    expect(screen.getByRole('searchbox', { name: '搜索候选' })).toHaveValue(
+      '来源A'
+    );
+    expect(
+      screen.getByText(/仅在现有候选与已设置渠道中查找替代接口/)
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '查看全部候选' }));
+    expect(
+      await screen.findByRole('heading', { name: '候选来源' })
+    ).toBeInTheDocument();
+    expect(
+      (global.fetch as jest.Mock).mock.calls.every(
+        ([, init]) => init.method === 'GET'
+      )
+    ).toBe(true);
+    expect(data.catalog.sources[0]).toMatchObject({
+      key: 'a',
+      api: 'csp_Original',
+      state: 'active',
+    });
+  });
+
+  it('archives only unsupported members of a mixed group above 200 and offers paused restoration on undo', async () => {
+    let current = snapshot();
+    const legacy = Array.from({ length: 205 }, (_, index) => ({
+      ...source(`legacy${index}`),
+      api: `csp_Legacy${index}`,
+    }));
+    current.catalog.sources = [
+      { ...source('a'), diagnostic: diagnostic() },
+      {
+        ...source('network'),
+        diagnostic: {
+          ...diagnostic(),
+          status: 'unknown',
+          stages: [
+            { stage: 'connection', status: 'unknown', message: '连接超时' },
+          ],
+        },
+      },
+      ...legacy,
+    ];
+    const writes: SourceCommand[] = [];
+    global.fetch = jest.fn(async (_url: unknown, init?: RequestInit) => {
+      if (init?.method !== 'POST') return response(current);
+      const command: SourceCommand = JSON.parse(init.body as string);
+      writes.push(command);
+      if (command.action === 'state') {
+        const operation = {
+          id: command.operationId as string,
+          action: 'state',
+          at: 1,
+          actor: 'admin',
+          summary: '已归档 205 项',
+          affectedKeys: legacy.map((item) => item.key),
+          undoable: true,
+          before: legacy,
+        };
+        current = {
+          ...current,
+          operation,
+          catalog: {
+            ...current.catalog,
+            revision: 2,
+            schemaRevision: 2,
+            sources: current.catalog.sources.map((item) =>
+              (command.keys as string[]).includes(item.key)
+                ? { ...item, state: 'archived', version: 2 }
+                : item
+            ),
+            operations: [operation],
+          },
+        };
+      } else if (command.action === 'undo') {
+        current = {
+          ...current,
+          operation: {
+            id: command.operationId as string,
+            action: 'undo',
+            at: 2,
+            actor: 'admin',
+            summary: '归档已撤销',
+            affectedKeys: [],
+            undoable: false,
+          },
+          catalog: {
+            ...current.catalog,
+            revision: 3,
+            schemaRevision: 3,
+            sources: current.catalog.sources.map((item) =>
+              legacy.some((entry) => entry.key === item.key)
+                ? { ...item, state: 'paused', version: 3 }
+                : item
+            ),
+            operations: current.catalog.operations.map((operation) => ({
+              ...operation,
+              undoneAt: 2,
+            })),
+          },
+        };
+      }
+      return response(current);
+    });
+    render(<VideoSourceConfig />);
+    fireEvent.click(
+      await screen.findByRole('button', { name: '待处理（206）' })
+    );
+    expect(
+      screen.getByRole('button', { name: '来源NETWORK' })
+    ).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole('button', { name: '归档此范围内不支持的来源（205）…' })
+    );
+    const dialog = await screen.findByRole('dialog', { name: '确认归档来源' });
+    expect(
+      within(dialog).getByText(
+        /当前待处理范围：全部原因；仅归档格式不支持的来源，共 205 项/
+      )
+    ).toBeInTheDocument();
+    expect(within(dialog).getAllByRole('listitem')).toHaveLength(205);
+    expect(within(dialog).queryByText('来源NETWORK')).not.toBeInTheDocument();
+    expect(writes).toHaveLength(0);
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: '确认归档 205 项' })
+    );
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({
+      action: 'state',
+      state: 'archived',
+      keys: legacy.map((item) => item.key),
+    });
+    expect(
+      await screen.findByText('可撤销归档。恢复后先暂停推荐，原观看记录保留。')
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '撤销这次修改' }));
+    await waitFor(() =>
+      expect(writes[1]).toMatchObject({
+        action: 'undo',
+        targetOperationId: writes[0].operationId,
+      })
+    );
+    expect(
+      await screen.findByText(
+        '归档已撤销，来源已恢复到列表；原先允许推荐的来源先暂停推荐，可检查后再恢复。'
+      )
+    ).toBeInTheDocument();
+    expect(
+      current.catalog.sources.filter((item) => item.state === 'paused')
+    ).toHaveLength(205);
+    expect(current.catalog.sources[0]).toMatchObject({
+      key: 'a',
+      state: 'active',
+    });
+    expect(
+      current.catalog.sources.find((item) => item.key === 'network')
+    ).toMatchObject({ state: 'active' });
+  });
+
   it('explains an incompatible legacy interface and disables checks without changing its manual state', async () => {
     const data = snapshot();
     data.catalog.sources[0] = {
@@ -69,7 +354,10 @@ describe('video source workbench', () => {
     };
     global.fetch = jest.fn().mockResolvedValue(response(data));
     render(<VideoSourceConfig />);
-    expect(await screen.findByText('接口不兼容')).toBeInTheDocument();
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'TVBox / 脚本扩展（1）' })
+    );
+    expect(await screen.findByText('需要 TVBox 爬虫')).toBeInTheDocument();
     expect(screen.getByText('暂不参与搜索')).toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: '检查来源A接口' })
@@ -81,12 +369,10 @@ describe('video source workbench', () => {
     fireEvent.click(screen.getByRole('button', { name: '来源A' }));
     const dialog = await screen.findByRole('dialog', { name: '来源A' });
     expect(
-      within(dialog).getByRole('heading', { name: '使用状态：使用中' })
+      within(dialog).getByRole('heading', { name: '管理设置：允许推荐' })
     ).toBeInTheDocument();
     expect(
-      within(dialog).getByText(
-        '此地址需要专用爬虫，当前仅支持 HTTP(S) JSON 接口。'
-      )
+      within(dialog).getByText(/这是 TVBox 爬虫标识或 JAR 配置/)
     ).toBeInTheDocument();
     expect(
       within(dialog).getByRole('button', { name: '检查接口' })
@@ -111,6 +397,7 @@ describe('video source workbench', () => {
     const data = snapshot();
     data.catalog.sources[0] = {
       ...source('a'),
+      api: 'csp_LegacySpider',
       unsupportedReason: '不支持的接口',
     };
     const writes: SourceCommand[] = [];
@@ -120,6 +407,9 @@ describe('video source workbench', () => {
     });
     render(<VideoSourceConfig />);
     await screen.findByRole('button', { name: '添加来源' });
+    fireEvent.change(screen.getByRole('combobox', { name: '状态' }), {
+      target: { value: 'all' },
+    });
     fireEvent.click(screen.getByText('更多操作'));
     fireEvent.click(screen.getByRole('button', { name: '检查全部兼容来源' }));
     await waitFor(() =>
@@ -163,7 +453,7 @@ describe('video source workbench', () => {
       within(dialog).getByText('上游目录已移除，本地来源保留。')
     ).toBeInTheDocument();
     expect(
-      within(dialog).getByRole('heading', { name: '使用状态：使用中' })
+      within(dialog).getByRole('heading', { name: '管理设置：允许推荐' })
     ).toBeInTheDocument();
     expect(
       (global.fetch as jest.Mock).mock.calls.every(
@@ -235,6 +525,13 @@ describe('video source workbench', () => {
   it('previews all classifications, schedules checks, and enables only a current passed candidate', async () => {
     let current = snapshot();
     const item = candidate();
+    const extension = {
+      ...candidate('http-extension'),
+      name: 'HTTP爬虫候选',
+      state: 'ready' as const,
+      importMetadata: { type: 3 },
+      diagnostic: diagnostic(),
+    };
     const plan: ImportPlan = {
       id: 'plan-one',
       createdAt: Date.now(),
@@ -271,6 +568,16 @@ describe('video source workbench', () => {
           kind: 'invalid',
           reason: '地址无效',
         },
+        {
+          entryId: 'five',
+          name: extension.name,
+          api: extension.api,
+          kind: 'new',
+          candidateId: extension.id,
+          candidateVersion: 1,
+          importMetadata: extension.importMetadata,
+          diagnostic: extension.diagnostic,
+        },
       ],
     };
     const writes: SourceCommand[] = [];
@@ -284,7 +591,7 @@ describe('video source workbench', () => {
           catalog: {
             ...current.catalog,
             schemaRevision: 2,
-            candidates: [item],
+            candidates: [item, extension],
             plans: [plan],
           },
           plan,
@@ -563,7 +870,10 @@ describe('video source workbench', () => {
 
   it('requires an explicit decision before pausing the final recommended source', async () => {
     const data = snapshot();
-    data.catalog.sources = [source('a')];
+    data.catalog.sources = [
+      source('a'),
+      { ...source('legacy'), api: 'csp_LegacySpider' },
+    ];
     const writes: SourceCommand[] = [];
     global.fetch = jest.fn(async (_url: unknown, init?: RequestInit) => {
       if (init?.method === 'POST') writes.push(JSON.parse(init.body as string));

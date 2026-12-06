@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 
+import { analyzeImportedSourceCompatibility } from '@/lib/sources/capability';
 import type {
   ImportPlan,
   ManagedSource,
@@ -12,6 +13,7 @@ import type {
 } from '@/lib/sources/types';
 import type { SourceActionResponse } from '@/hooks/useSourceManager';
 
+import { sourceFormatLabel, sourceSearchLabel } from './presentation';
 import { diagnosticText, SourceDiagnosticDetails } from './SourceDiagnostic';
 import {
   buttonClass,
@@ -40,7 +42,7 @@ const createDraft = (source: ManagedSource, revision: number): EditDraft => ({
 });
 
 export const sourceStateLabel: Record<SourceState, string> = {
-  active: '使用中',
+  active: '允许推荐',
   paused: '暂停推荐',
   archived: '已归档',
 };
@@ -54,6 +56,7 @@ export function SourceDetailsPanel({
   run,
   onState,
   onPlan,
+  onFindReplacement,
   proposed,
   operationError,
 }: {
@@ -65,6 +68,7 @@ export function SourceDetailsPanel({
   run: (command: SourceCommand) => Promise<SourceActionResponse>;
   onState: (keys: string[], state: SourceState) => void;
   onPlan: (plan: ImportPlan) => void;
+  onFindReplacement: (source: ManagedSource) => void;
   proposed?: SourceCandidate | null;
   operationError?: string | null;
 }) {
@@ -86,6 +90,12 @@ export function SourceDetailsPanel({
     setMessage(null);
   }, [sourceKey]);
   if (!source || !data) return null;
+  const capability = analyzeImportedSourceCompatibility(
+    source.api,
+    source.importMetadata
+  );
+  const needsReplacement =
+    capability.kind === 'tvbox-spider' || capability.kind === 'script';
   const draft = drafts[source.key];
   const dirty = Boolean(
     draft &&
@@ -240,9 +250,7 @@ export function SourceDetailsPanel({
               type='button'
               className={primaryClass}
               disabled={
-                busy ||
-                source.state === 'archived' ||
-                Boolean(source.unsupportedReason)
+                busy || source.state === 'archived' || !capability.supported
               }
               onClick={() =>
                 void run({ action: 'check', keys: [source.key] }).catch(
@@ -258,7 +266,11 @@ export function SourceDetailsPanel({
               className={buttonClass}
               onClick={startEdit}
             >
-              {dirty ? '继续编辑草稿' : '编辑来源'}
+              {dirty
+                ? '继续编辑草稿'
+                : capability.kind === 'missing-address'
+                ? '补充接口地址'
+                : '编辑来源'}
             </button>
           </>
         )
@@ -290,7 +302,9 @@ export function SourceDetailsPanel({
             />
           </label>
           <label className='block text-sm font-medium'>
-            接口地址
+            {capability.supported
+              ? '接口地址'
+              : `${capability.endpointLabel}（修改为兼容接口地址）`}
             <input
               disabled={busy}
               required
@@ -463,10 +477,11 @@ export function SourceDetailsPanel({
           )}
           <section className='space-y-2'>
             <h3 className='font-semibold'>
-              使用状态：{sourceStateLabel[source.state]}
+              管理设置：{sourceStateLabel[source.state]}
             </h3>
+            <p className='font-medium'>搜索状态：{sourceSearchLabel(source)}</p>
             <p className='text-sm leading-6 text-gray-600 dark:text-gray-400'>
-              {source.unsupportedReason
+              {!capability.supported
                 ? '暂不参与搜索。原有管理状态保留，可修改地址、暂停推荐或归档。'
                 : source.state === 'active'
                 ? '参与新搜索与选源。'
@@ -516,17 +531,42 @@ export function SourceDetailsPanel({
               )}
             </div>
           </section>
-          {source.unsupportedReason ? (
+          {!capability.supported ? (
             <section className='space-y-2 rounded-lg bg-amber-50 p-4 text-sm dark:bg-amber-950/40'>
               <h3 className='font-semibold text-amber-800 dark:text-amber-300'>
-                接口不兼容
+                {capability.title}
               </h3>
               <p className='break-words text-gray-700 dark:text-gray-300'>
-                {source.unsupportedReason}
+                {capability.description}
               </p>
               <p className='text-gray-600 dark:text-gray-400'>
-                接口检查已跳过，不消耗检查配额。修改为兼容地址后可重新检查。
+                {capability.nextStep} 接口检查已跳过，不消耗检查配额。
               </p>
+              {needsReplacement && (
+                <p className='text-gray-600 dark:text-gray-400'>
+                  网站没有运行这个爬虫或脚本，这不代表它的上游网站已失效。替代接口应单独接入；只有确认同一目录和影片编号时才可原位修改。
+                </p>
+              )}
+              <div className='flex flex-wrap gap-2'>
+                <button
+                  type='button'
+                  className={buttonClass}
+                  disabled={busy}
+                  onClick={startEdit}
+                >
+                  {capability.kind === 'missing-address'
+                    ? '填写接口地址'
+                    : '修改接口地址'}
+                </button>
+                <button
+                  type='button'
+                  className={buttonClass}
+                  disabled={busy}
+                  onClick={() => onFindReplacement(source)}
+                >
+                  去发现查找替代
+                </button>
+              </div>
             </section>
           ) : (
             <SourceDiagnosticDetails
@@ -542,8 +582,8 @@ export function SourceDetailsPanel({
             </summary>
             <dl className='space-y-3 py-3'>
               <div>
-                <dt className='text-gray-500'>接口地址</dt>
-                <dd className='break-all'>{source.api}</dd>
+                <dt className='text-gray-500'>{capability.endpointLabel}</dt>
+                <dd className='break-all'>{source.api || '尚未填写'}</dd>
               </div>
               {source.detail && (
                 <div>
@@ -552,8 +592,8 @@ export function SourceDetailsPanel({
                 </div>
               )}
               <div>
-                <dt className='text-gray-500'>格式</dt>
-                <dd>MacCMS JSON</dd>
+                <dt className='text-gray-500'>格式识别</dt>
+                <dd>{sourceFormatLabel(source)}</dd>
               </div>
               <div>
                 <dt className='text-gray-500'>来源标识</dt>

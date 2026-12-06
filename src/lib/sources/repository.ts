@@ -6,9 +6,14 @@ import {
   throwIfAborted,
 } from '@/lib/request-control';
 
-import { unsupportedSourceReason } from './capability';
+import { analyzeImportedSourceCompatibility } from './capability';
 import { SourceRequestError } from './model';
-import type { SourceCatalog, SourceOperation } from './types';
+import type {
+  SourceCatalog,
+  SourceDiagnostic,
+  SourceOperation,
+  SourceProtocol,
+} from './types';
 
 export const SOURCE_DOCUMENT = 'source-catalog';
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -18,7 +23,7 @@ export async function initialSourceCatalog(
 ): Promise<SourceCatalog> {
   const legacy = await getLegacySourceConfig(signal);
   const now = Date.now();
-  return {
+  return validateCatalog({
     schemaVersion: 1,
     schemaRevision: 0,
     revision: 0,
@@ -32,7 +37,6 @@ export async function initialSourceCatalog(
       from: source.from,
       state: source.disabled ? 'paused' : 'active',
       protocol: 'maccms-json',
-      unsupportedReason: unsupportedSourceReason(source.api),
       version: 1,
       createdAt: now,
       updatedAt: now,
@@ -60,7 +64,23 @@ export async function initialSourceCatalog(
       checks: 0,
       discovered: 0,
     },
-  };
+  });
+}
+
+function observedProtocol(record: {
+  version: number;
+  diagnostic?: SourceDiagnostic;
+}): SourceProtocol | undefined {
+  const diagnostic = record.diagnostic;
+  if (
+    diagnostic &&
+    diagnostic.version === record.version &&
+    diagnostic.expiresAt > Date.now() &&
+    (diagnostic.protocol === 'maccms-json' ||
+      diagnostic.protocol === 'maccms-xml')
+  )
+    return diagnostic.protocol;
+  return undefined;
 }
 
 function validateCatalog(value: SourceCatalog): SourceCatalog {
@@ -86,10 +106,48 @@ function validateCatalog(value: SourceCatalog): SourceCatalog {
   // management state, identity or revisions, and do not mutate an SDK snapshot.
   return {
     ...value,
-    sources: value.sources.map((source) => ({
-      ...source,
-      unsupportedReason: unsupportedSourceReason(source.api),
-    })),
+    sources: value.sources.map((source) => {
+      const compatibility = analyzeImportedSourceCompatibility(
+        source.api,
+        source.importMetadata
+      );
+      return {
+        ...source,
+        compatibility,
+        protocol:
+          observedProtocol(source) || compatibility.protocol || source.protocol,
+        unsupportedReason: compatibility.supported
+          ? undefined
+          : compatibility.description,
+      };
+    }),
+    candidates: value.candidates.map((candidate) => {
+      const compatibility = analyzeImportedSourceCompatibility(
+        candidate.api,
+        candidate.importMetadata
+      );
+      // Old XML entries were blocked before XML parsing was available. Reopen
+      // only that format decision; manual ignored/connected states stay intact.
+      const reopenXml =
+        candidate.state === 'unsupported' &&
+        compatibility.supported &&
+        compatibility.protocol === 'maccms-xml';
+      return {
+        ...candidate,
+        compatibility,
+        protocol: compatibility.supported
+          ? (!reopenXml && observedProtocol(candidate)) ||
+            compatibility.protocol
+          : undefined,
+        ...(reopenXml
+          ? {
+              state: 'pending' as const,
+              diagnostic: undefined,
+              message: '已支持 XML 接口，等待服务端检查；尚未验证播放。',
+            }
+          : {}),
+      };
+    }),
   };
 }
 

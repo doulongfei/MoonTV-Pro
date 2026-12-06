@@ -8,6 +8,11 @@ export interface ParsedPlaySource {
   play_groups?: PlayGroup[];
 }
 
+export interface PlaySourceParseOptions {
+  /** XML has already applied its text/CDATA semantics; never decode it again. */
+  decodeEntities?: boolean;
+}
+
 function decodeUrlEntities(value: string): string {
   return value
     .replace(/&amp;/gi, '&')
@@ -15,8 +20,14 @@ function decodeUrlEntities(value: string): string {
     .replace(/&#x0*26;/gi, '&');
 }
 
-function httpUrl(value: string): string | null {
-  const candidate = decodeUrlEntities(value.trim());
+function httpUrl(
+  value: string,
+  options: PlaySourceParseOptions = {}
+): string | null {
+  const candidate =
+    options.decodeEntities === false
+      ? value.trim()
+      : decodeUrlEntities(value.trim());
   try {
     const url = new URL(candidate);
     // Preserve signed media URLs exactly; metadata query normalization is separate.
@@ -45,7 +56,8 @@ const groupName = (name: string) => name.normalize('NFKC').trim().toLowerCase();
 /** Keep every group, with the former HLS-first default projection for old callers. */
 export function parsePlaySources(
   playUrls: string | null = '',
-  playFrom: string | null = ''
+  playFrom: string | null = '',
+  options: PlaySourceParseOptions = {}
 ): ParsedPlaySource {
   const names = (typeof playFrom === 'string' ? playFrom : '').split('$$$');
   const rawGroups = (typeof playUrls === 'string' ? playUrls : '')
@@ -57,7 +69,10 @@ export function parsePlaySources(
         const entry = item.trim();
         const separator = /^https?:\/\//i.test(entry) ? -1 : entry.indexOf('$');
         const title = separator < 0 ? '' : entry.slice(0, separator).trim();
-        const url = httpUrl(separator < 0 ? entry : entry.slice(separator + 1));
+        const url = httpUrl(
+          separator < 0 ? entry : entry.slice(separator + 1),
+          options
+        );
         if (!url || seen.has(url)) continue;
         seen.add(url);
         entries.push({ url, title });
@@ -129,13 +144,17 @@ export function parsePlaySources(
 }
 
 /** Legacy HTML extraction remains a single explicitly unidentified group. */
-export function parseHlsUrlsFromText(text: string): ParsedPlaySource {
-  const normalized = text.replace(/\\\//g, '/');
+export function parseHlsUrlsFromText(
+  text: string,
+  options: PlaySourceParseOptions = {}
+): ParsedPlaySource {
+  const normalized =
+    options.decodeEntities === false ? text : text.replace(/\\\//g, '/');
   const candidates = normalized.match(/https?:\/\/[^\s"'<>\\#]+/g) || [];
   const episodes = Array.from(
     new Set(
       candidates
-        .map(httpUrl)
+        .map((url) => httpUrl(url, options))
         .filter((url): url is string => !!url && isHlsUrl(url))
     )
   );

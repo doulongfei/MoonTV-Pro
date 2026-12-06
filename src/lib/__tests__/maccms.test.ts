@@ -33,6 +33,7 @@ describe('MacCMS JSON contract', () => {
     expect(parseMacCmsResponse('\ufeff{"list":[],"pagecount":1}')).toEqual({
       list: [],
       pagecount: 1,
+      format: 'json',
     });
   });
 
@@ -68,6 +69,7 @@ describe('MacCMS JSON contract', () => {
         },
       ],
       discardedItems: 5,
+      format: 'json',
     });
   });
 
@@ -82,6 +84,7 @@ describe('MacCMS JSON contract', () => {
       parseMacCmsResponse('{"list":[{"vod_name":"Legacy detail"}]}')
     ).toEqual({
       list: [{ vod_name: 'Legacy detail' }],
+      format: 'json',
     });
   });
 

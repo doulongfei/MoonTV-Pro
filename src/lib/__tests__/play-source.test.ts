@@ -65,4 +65,17 @@ describe('play source parsing', () => {
     ]);
     expect(result.episode_titles).toEqual(['', '']);
   });
+
+  it('does not reinterpret XML-decoded text or CDATA as HTML entities or escaped JSON', () => {
+    const url = 'https://cdn.example/1.m3u8?token=a%2Fb%26c&amp;literal=1';
+    expect(
+      parsePlaySources(`正片$${url}`, 'hls', { decodeEntities: false }).episodes
+    ).toEqual([url]);
+    expect(
+      parseHlsUrlsFromText(url, { decodeEntities: false }).episodes
+    ).toEqual([url]);
+    expect(parsePlaySources(`正片$${url}`, 'hls').episodes).toEqual([
+      'https://cdn.example/1.m3u8?token=a%2Fb%26c&literal=1',
+    ]);
+  });
 });

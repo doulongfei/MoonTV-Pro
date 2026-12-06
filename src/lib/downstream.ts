@@ -7,6 +7,7 @@ import {
   buildMacCmsUrl,
   parseMacCmsResponse,
 } from './maccms';
+import { MacCmsXmlError } from './maccms-xml';
 import { parseHlsUrlsFromText, parsePlaySources } from './play-source';
 import { throwIfAborted } from './request-control';
 import { metadataCacheTtl, SearchRequestCache } from './search-cache';
@@ -68,11 +69,17 @@ function cacheKey(
 
 function toSearchResult(
   item: IdentifiedApiSearchItem,
-  apiSite: ApiSite
+  apiSite: ApiSite,
+  format: 'json' | 'xml' = 'json'
 ): SearchResult {
-  let playSource = parsePlaySources(item.vod_play_url, item.vod_play_from);
+  const parseOptions = { decodeEntities: format !== 'xml' };
+  let playSource = parsePlaySources(
+    item.vod_play_url,
+    item.vod_play_from,
+    parseOptions
+  );
   if (!playSource.episodes.length && typeof item.vod_content === 'string') {
-    playSource = parseHlsUrlsFromText(item.vod_content);
+    playSource = parseHlsUrlsFromText(item.vod_content, parseOptions);
   }
   return {
     id: String(item.vod_id),
@@ -140,7 +147,9 @@ export function searchPageFromApi(
       const data = parseMacCmsResponse(text);
       const pageCount = Number(data?.pagecount) || 1;
       return {
-        results: validItems(data).map((item) => toSearchResult(item, apiSite)),
+        results: validItems(data).map((item) =>
+          toSearchResult(item, apiSite, data.format)
+        ),
         pageCount: Math.max(1, Math.min(100, Math.floor(pageCount))),
       };
     },
@@ -197,7 +206,7 @@ export function getDetailFromApi(
     async (signal) => {
       const detailUrl = buildMacCmsUrl(apiSite.api, { id });
       // Transport failures and cancellation keep their original error. Only an
-      // unsupported/empty JSON payload should try the configured HTML format.
+      // unsupported/empty metadata payload should try the configured HTML format.
       const text = await fetchSourceText(
         detailUrl,
         API_CONFIG.detail.headers,
@@ -228,13 +237,18 @@ export function getDetailFromApi(
             : undefined;
         const item = exactMatch || unidentifiedSingle;
         if (!item) throw new Error('获取到的详情内容无效');
-        const result = toSearchResult({ ...item, vod_id: id }, apiSite);
+        const result = toSearchResult(
+          { ...item, vod_id: id },
+          apiSite,
+          data.format
+        );
         if (result.episodes.length) return result;
         apiError = new Error('详情未提供可播放地址，请尝试其他来源');
       } catch (error) {
+        if (error instanceof MacCmsXmlError && error.blockFallback) throw error;
         apiError = error;
       }
-      // Some legacy sources need HTML extraction. Prefer their configured JSON
+      // Some legacy sources need HTML extraction. Prefer their configured metadata
       // API so a working feed is not blocked by a verification page on the website.
       if (apiSite.detail) return handleSpecialSourceDetail(id, apiSite, signal);
       throw apiError;

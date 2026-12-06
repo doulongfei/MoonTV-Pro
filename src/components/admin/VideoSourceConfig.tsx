@@ -11,8 +11,13 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
+import {
+  analyzeImportedSourceCompatibility,
+  isSourceSearchable,
+} from '@/lib/sources/capability';
 import type {
   ImportPlan,
+  ManagedSource,
   SourceCandidate,
   SourceCommand,
   SourceState,
@@ -26,10 +31,16 @@ import {
   reconcileSourceOrder,
 } from './sources/order';
 import {
+  SourceIssue,
+  sourceIssue,
+  sourceIssueLabels,
+  sourceSearchLabel,
+} from './sources/presentation';
+import {
   SourceDetailsPanel,
   sourceStateLabel,
 } from './sources/SourceDetailsPanel';
-import { DiagnosticSummary, diagnosticText } from './sources/SourceDiagnostic';
+import { DiagnosticSummary } from './sources/SourceDiagnostic';
 import { SourceInputPanel } from './sources/SourceInputPanel';
 import {
   buttonClass,
@@ -44,27 +55,17 @@ import { SourceTasks } from './sources/SourceTasks';
 
 type View = 'connected' | 'discovery';
 type Panel = 'input' | 'details' | 'settings' | 'confirm' | null;
-type SourceFilter = 'all' | 'attention' | 'paused' | 'archived';
+type SourceFilter = 'compatible' | 'all' | 'attention' | 'paused' | 'archived';
 type OrderDraft = { keys: string[]; revision: number };
 type Confirmation = {
   keys: string[];
   state: SourceState;
   revision: number;
   returnTo: Panel;
+  scopeLabel?: string;
 };
 
-function needsAttention(source: {
-  diagnostic?: Parameters<typeof diagnosticText>[0];
-  unsupportedReason?: string;
-  version: number;
-  state: SourceState;
-}) {
-  return (
-    source.state !== 'archived' &&
-    (Boolean(source.unsupportedReason) ||
-      diagnosticText(source.diagnostic, source.version) !== '接口检查通过')
-  );
-}
+const needsAttention = (source: ManagedSource) => sourceIssue(source) !== null;
 function candidateRank(candidate: SourceCandidate): number {
   return candidate.state === 'ready'
     ? 0
@@ -89,7 +90,8 @@ export function VideoSourceConfig(
   const [proposed, setProposed] = useState<SourceCandidate | null>(null);
   const [initialPlan, setInitialPlan] = useState<ImportPlan | null>(null);
   const [sourceSearch, setSourceSearch] = useState('');
-  const [filter, setFilter] = useState<SourceFilter>('all');
+  const [filter, setFilter] = useState<SourceFilter>('compatible');
+  const [issueFilter, setIssueFilter] = useState<SourceIssue | 'all'>('all');
   const [displaySort, setDisplaySort] = useState<
     'priority' | 'attention' | 'name'
   >('priority');
@@ -99,6 +101,7 @@ export function VideoSourceConfig(
   const [reordering, setReordering] = useState(false);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [undoId, setUndoId] = useState<string | null>(null);
+  const [undoArchive, setUndoArchive] = useState(false);
   const [candidateSearch, setCandidateSearch] = useState('');
   const [candidateFilter, setCandidateFilter] = useState<
     'pending' | 'ignored' | 'connected'
@@ -106,6 +109,7 @@ export function VideoSourceConfig(
   const [candidateOrder, setCandidateOrder] = useState<string[] | null>(null);
   const [candidateSelection, setCandidateSelection] = useState<string[]>([]);
   const [candidateLimit, setCandidateLimit] = useState(50);
+  const [replacementFor, setReplacementFor] = useState<string | null>(null);
   const blocked = Boolean(
     manager.busy || manager.uncertain || access !== 'ready'
   );
@@ -120,11 +124,41 @@ export function VideoSourceConfig(
     () =>
       catalog?.sources
         .filter(
-          (source) => source.state !== 'archived' && !source.unsupportedReason
+          (source) =>
+            source.state !== 'archived' &&
+            analyzeImportedSourceCompatibility(
+              source.api,
+              source.importMetadata
+            ).supported
         )
         .map((source) => source.key) ?? [],
     [catalog?.sources]
   );
+  const issueCounts = useMemo(() => {
+    const counts: Record<SourceIssue, number> = {
+      extension: 0,
+      address: 0,
+      network: 0,
+      check: 0,
+      unverified: 0,
+    };
+    catalog?.sources.forEach((source) => {
+      const issue = sourceIssue(source);
+      if (issue) counts[issue]++;
+    });
+    return counts;
+  }, [catalog?.sources]);
+  const attentionCount = Object.values(issueCounts).reduce(
+    (sum, count) => sum + count,
+    0
+  );
+  useEffect(() => {
+    if (!replacementFor || view !== 'discovery') return;
+    const frame = requestAnimationFrame(() =>
+      document.getElementById('source-candidate-search')?.focus()
+    );
+    return () => cancelAnimationFrame(frame);
+  }, [replacementFor, view]);
 
   useEffect(() => {
     setOrderDraft((previous) => {
@@ -159,12 +193,20 @@ export function VideoSourceConfig(
           ? { ...previous, revision: response.catalog.revision }
           : previous
       );
-      if (response.operation?.undoable && !response.operation.undoneAt)
+      if (response.operation?.undoable && !response.operation.undoneAt) {
         setUndoId(response.operation.id);
+        setUndoArchive(
+          command.action === 'state' && command.state === 'archived'
+        );
+      }
+      if (command.action === 'undo' && undoArchive)
+        setLocalNotice(
+          '归档已撤销，来源已恢复到列表；原先允许推荐的来源先暂停推荐，可检查后再恢复。'
+        );
       if (command.action === 'undo') setUndoId(null);
       return response;
     },
-    [data?.catalog.revision, execute]
+    [data?.catalog.revision, execute, undoArchive]
   );
   const perform = (command: SourceCommand) => {
     void run(command).catch(() => undefined);
@@ -184,6 +226,19 @@ export function VideoSourceConfig(
     setInitialPlan(plan);
     setPanel('input');
   };
+  const findReplacement = (source: ManagedSource) => {
+    setPanel(null);
+    changeView('discovery');
+    setReplacementFor(source.name);
+    setCandidateSearch(source.name);
+    setCandidateFilter('pending');
+    setCandidateOrder(
+      (catalog?.candidates ?? []).map((candidate) => candidate.id)
+    );
+    setLocalNotice(
+      '仅在现有候选与已设置渠道中查找替代接口。替代来源需单独预览接入，不会覆盖原来源标识与观看记录。'
+    );
+  };
   const previewCandidates = async (ids: string[]) => {
     try {
       const response = await run({
@@ -196,11 +251,13 @@ export function VideoSourceConfig(
       /* The persistent operation notice explains the failure. */
     }
   };
-  const requestState = (keys: string[], state: SourceState) => {
+  const requestState = (
+    keys: string[],
+    state: SourceState,
+    scopeLabel?: string
+  ) => {
     if (!catalog || !keys.length) return;
-    const active = catalog.sources.filter(
-      (source) => source.state === 'active'
-    );
+    const active = catalog.sources.filter(isSourceSearchable);
     const lastActive =
       state !== 'active' &&
       active.length > 0 &&
@@ -211,6 +268,7 @@ export function VideoSourceConfig(
         state,
         revision: catalog.revision,
         returnTo: panel,
+        scopeLabel,
       });
       setPanel('confirm');
     } else perform({ action: 'state', keys, state });
@@ -237,6 +295,7 @@ export function VideoSourceConfig(
     setSelected([]);
     setSourceSearch(nextSearch);
     setFilter(nextFilter);
+    if (nextFilter !== 'attention') setIssueFilter('all');
   };
   const changeView = (next: View) => {
     setView(next);
@@ -259,7 +318,13 @@ export function VideoSourceConfig(
           ? source.state === 'archived'
           : source.state !== 'archived') &&
         (filter !== 'paused' || source.state === 'paused') &&
+        (filter !== 'compatible' ||
+          analyzeImportedSourceCompatibility(source.api, source.importMetadata)
+            .supported) &&
         (filter !== 'attention' || needsAttention(source)) &&
+        (filter !== 'attention' ||
+          issueFilter === 'all' ||
+          sourceIssue(source) === issueFilter) &&
         `${source.name} ${sourceHost(source.api)}`
           .toLowerCase()
           .includes(sourceSearch.toLowerCase())
@@ -278,11 +343,19 @@ export function VideoSourceConfig(
     catalog,
     displaySort,
     filter,
+    issueFilter,
     orderDraft,
     reordering,
     sourceSearch,
   ]);
   const visibleKeys = sources.map((source) => source.key);
+  const unsupportedVisibleKeys = sources
+    .filter(
+      (source) =>
+        !analyzeImportedSourceCompatibility(source.api, source.importMetadata)
+          .supported
+    )
+    .map((source) => source.key);
   const safeSelection = selected.filter((key) => visibleKeys.includes(key));
   const checkableSelection = safeSelection.filter((key) =>
     checkableKeys.includes(key)
@@ -530,6 +603,9 @@ export function VideoSourceConfig(
           {latestUndo && (
             <SourceNotice>
               {latestUndo.summary}
+              {undoArchive && (
+                <p>可撤销归档。恢复后先暂停推荐，原观看记录保留。</p>
+              )}
               <button
                 type='button'
                 className={buttonClass}
@@ -585,6 +661,70 @@ export function VideoSourceConfig(
               aria-labelledby='source-tab-connected'
               className='space-y-4'
             >
+              {!reordering && (
+                <>
+                  <div
+                    className='flex flex-wrap gap-2'
+                    aria-label='来源处理范围'
+                  >
+                    <button
+                      type='button'
+                      className={`${buttonClass} ${
+                        filter === 'compatible'
+                          ? 'bg-green-50 text-green-800 dark:bg-green-950/40 dark:text-green-300'
+                          : ''
+                      }`}
+                      aria-pressed={filter === 'compatible'}
+                      onClick={() => changeScope('', 'compatible')}
+                    >
+                      可检查接口（{checkableKeys.length}）
+                    </button>
+                    <button
+                      type='button'
+                      className={`${buttonClass} ${
+                        filter === 'attention'
+                          ? 'bg-amber-50 text-amber-900 dark:bg-amber-950/40 dark:text-amber-200'
+                          : ''
+                      }`}
+                      aria-pressed={filter === 'attention'}
+                      onClick={() => {
+                        changeScope('', 'attention');
+                        setIssueFilter('all');
+                      }}
+                    >
+                      待处理（{attentionCount}）
+                    </button>
+                  </div>
+                  <p className='text-sm leading-6 text-gray-600 dark:text-gray-400'>
+                    这里只按地址格式判断是否可检查，不保证搜索成功或视频可播放。管理设置与实际参与搜索分别显示。
+                  </p>
+                  {attentionCount > 0 && (
+                    <div
+                      className='flex flex-wrap items-center gap-2 text-sm'
+                      aria-label='待处理原因'
+                    >
+                      {(Object.keys(sourceIssueLabels) as SourceIssue[])
+                        .filter((issue) => issueCounts[issue] > 0)
+                        .map((issue) => (
+                          <button
+                            type='button'
+                            key={issue}
+                            className={buttonClass}
+                            aria-pressed={
+                              filter === 'attention' && issueFilter === issue
+                            }
+                            onClick={() => {
+                              changeScope('', 'attention');
+                              setIssueFilter(issue);
+                            }}
+                          >
+                            {sourceIssueLabels[issue]}（{issueCounts[issue]}）
+                          </button>
+                        ))}
+                    </div>
+                  )}
+                </>
+              )}
               <div className='flex flex-wrap items-end gap-3'>
                 <label className='min-w-[12rem] flex-1 text-sm'>
                   搜索来源
@@ -612,12 +752,42 @@ export function VideoSourceConfig(
                       )
                     }
                   >
+                    <option value='compatible'>可检查接口</option>
                     <option value='all'>全部未归档</option>
                     <option value='attention'>待处理</option>
                     <option value='paused'>暂停推荐</option>
                     <option value='archived'>已归档</option>
                   </select>
                 </label>
+                {filter === 'attention' && (
+                  <label className='text-sm'>
+                    待处理原因
+                    <select
+                      className={`${controlClass} ml-2`}
+                      value={issueFilter}
+                      disabled={reordering}
+                      onChange={(event) => {
+                        if (selected.length)
+                          setLocalNotice(
+                            '已切换待处理范围，原来的批量选择已清除。'
+                          );
+                        setSelected([]);
+                        setIssueFilter(
+                          event.target.value as SourceIssue | 'all'
+                        );
+                      }}
+                    >
+                      <option value='all'>全部原因</option>
+                      {(Object.keys(sourceIssueLabels) as SourceIssue[]).map(
+                        (issue) => (
+                          <option key={issue} value={issue}>
+                            {sourceIssueLabels[issue]}（{issueCounts[issue]}）
+                          </option>
+                        )
+                      )}
+                    </select>
+                  </label>
+                )}
                 <label className='text-sm'>
                   列表显示
                   <select
@@ -692,6 +862,44 @@ export function VideoSourceConfig(
                 <SourceNotice>
                   正在调整全部 {sources.length}{' '}
                   个未归档来源的搜索优先级。可拖动，或使用每行的上移、下移按钮。只有保存后才会生效。
+                </SourceNotice>
+              )}
+              {!reordering && filter === 'attention' && sources.length > 0 && (
+                <SourceNotice>
+                  当前待处理范围：
+                  {issueFilter === 'all'
+                    ? '全部原因'
+                    : sourceIssueLabels[issueFilter]}
+                  ，共 {sources.length} 项
+                  {sourceSearch.trim()
+                    ? `，名称或域名包含“${sourceSearch.trim()}”`
+                    : ''}
+                  。归档是可撤销的管理操作，不表示来源永久失效。
+                  {unsupportedVisibleKeys.length > 0 && (
+                    <button
+                      type='button'
+                      className={buttonClass}
+                      disabled={blocked}
+                      onClick={() =>
+                        requestState(
+                          unsupportedVisibleKeys,
+                          'archived',
+                          `当前待处理范围：${
+                            issueFilter === 'all'
+                              ? '全部原因'
+                              : sourceIssueLabels[issueFilter]
+                          }${
+                            sourceSearch.trim()
+                              ? `；名称或域名包含“${sourceSearch.trim()}”`
+                              : ''
+                          }；仅归档格式不支持的来源`
+                        )
+                      }
+                    >
+                      归档此范围内不支持的来源（{unsupportedVisibleKeys.length}
+                      ）…
+                    </button>
+                  )}
                 </SourceNotice>
               )}
               {!reordering && sources.length > 0 && (
@@ -785,6 +993,8 @@ export function VideoSourceConfig(
                   <p>
                     {!catalog?.sources.length
                       ? '还没有接入视频源。'
+                      : filter === 'compatible' && !checkableKeys.length
+                      ? '暂时没有格式可检查的接口。可添加接口，或到待处理列表补充地址与查找替代。'
                       : '没有符合当前条件的来源。'}
                   </p>
                   {catalog?.sources.length ? (
@@ -804,180 +1014,196 @@ export function VideoSourceConfig(
                   <thead className='hidden border-b border-gray-200 text-xs text-gray-500 dark:border-gray-700 lg:table-header-group'>
                     <tr>
                       <th className='px-2 py-3'>来源</th>
-                      <th className='px-2 py-3'>使用状态</th>
+                      <th className='px-2 py-3'>搜索状态 / 管理设置</th>
                       <th className='px-2 py-3'>接口检查 / 播放证据</th>
                       <th className='px-2 py-3'>操作</th>
                     </tr>
                   </thead>
                   <tbody className='block lg:table-row-group'>
-                    {sources.map((source, index) => (
-                      <tr
-                        key={source.key}
-                        className='grid grid-cols-1 gap-2 border-b border-gray-200 py-4 dark:border-gray-700 lg:table-row'
-                        onDragOver={(event) => {
-                          if (reordering) event.preventDefault();
-                        }}
-                        onDrop={(event) => {
-                          if (reordering) {
-                            event.preventDefault();
-                            drop(
-                              event.dataTransfer.getData('text/source-key'),
-                              source.key
-                            );
-                          }
-                        }}
-                      >
-                        <td className='block px-2 lg:table-cell lg:py-4'>
-                          <div className='flex items-center gap-3'>
-                            {reordering ? (
-                              <span
-                                draggable
-                                onDragStart={(event) => {
-                                  event.dataTransfer.setData(
-                                    'text/source-key',
-                                    source.key
-                                  );
-                                  event.dataTransfer.effectAllowed = 'move';
-                                }}
-                                aria-hidden='true'
-                                className='cursor-grab p-2'
-                              >
-                                <GripVertical size={18} />
-                              </span>
+                    {sources.map((source, index) => {
+                      const capability = analyzeImportedSourceCompatibility(
+                        source.api,
+                        source.importMetadata
+                      );
+                      return (
+                        <tr
+                          key={source.key}
+                          className='grid grid-cols-1 gap-2 border-b border-gray-200 py-4 dark:border-gray-700 lg:table-row'
+                          onDragOver={(event) => {
+                            if (reordering) event.preventDefault();
+                          }}
+                          onDrop={(event) => {
+                            if (reordering) {
+                              event.preventDefault();
+                              drop(
+                                event.dataTransfer.getData('text/source-key'),
+                                source.key
+                              );
+                            }
+                          }}
+                        >
+                          <td className='block px-2 lg:table-cell lg:py-4'>
+                            <div className='flex items-center gap-3'>
+                              {reordering ? (
+                                <span
+                                  draggable
+                                  onDragStart={(event) => {
+                                    event.dataTransfer.setData(
+                                      'text/source-key',
+                                      source.key
+                                    );
+                                    event.dataTransfer.effectAllowed = 'move';
+                                  }}
+                                  aria-hidden='true'
+                                  className='cursor-grab p-2'
+                                >
+                                  <GripVertical size={18} />
+                                </span>
+                              ) : (
+                                <input
+                                  type='checkbox'
+                                  checked={safeSelection.includes(source.key)}
+                                  disabled={blocked}
+                                  onChange={(event) =>
+                                    setSelected((previous) =>
+                                      event.target.checked
+                                        ? [...previous, source.key]
+                                        : previous.filter(
+                                            (key) => key !== source.key
+                                          )
+                                    )
+                                  }
+                                  aria-label={`选择来源${source.name}`}
+                                  className='h-4 w-4 accent-green-600'
+                                />
+                              )}
+                              <div className='min-w-0'>
+                                <button
+                                  type='button'
+                                  className='min-h-[44px] break-words text-left font-medium text-gray-900 underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-green-500 dark:text-gray-100'
+                                  onClick={() => openSource(source.key)}
+                                >
+                                  {source.name}
+                                </button>
+                                <p className='break-all text-xs text-gray-500 dark:text-gray-400'>
+                                  {capability.supported
+                                    ? sourceHost(source.api)
+                                    : capability.endpointLabel}
+                                </p>
+                              </div>
+                            </div>
+                          </td>
+                          <td className='block px-2 lg:table-cell lg:py-4'>
+                            <span className='mr-2 text-gray-500 lg:hidden'>
+                              搜索状态
+                            </span>
+                            <span>{sourceSearchLabel(source)}</span>
+                            <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
+                              管理设置：{sourceStateLabel[source.state]}
+                            </p>
+                          </td>
+                          <td className='block px-2 lg:table-cell lg:py-4'>
+                            {!capability.supported ? (
+                              <div className='space-y-1 text-sm'>
+                                <p className='font-medium text-amber-800 dark:text-amber-300'>
+                                  {capability.title}
+                                </p>
+                                <p className='text-gray-600 dark:text-gray-400'>
+                                  {capability.nextStep}
+                                </p>
+                                <p className='break-words text-xs text-gray-500 dark:text-gray-400'>
+                                  {capability.description}
+                                </p>
+                              </div>
+                            ) : sourceIssue(source) === 'network' ? (
+                              <div className='space-y-1 text-sm text-amber-800 dark:text-amber-300'>
+                                <p>连接待确认</p>
+                                <p className='text-xs text-gray-500 dark:text-gray-400'>
+                                  地址格式受支持，本次连接未确认；可重新检查，不会自动停用。
+                                </p>
+                              </div>
                             ) : (
-                              <input
-                                type='checkbox'
-                                checked={safeSelection.includes(source.key)}
-                                disabled={blocked}
-                                onChange={(event) =>
-                                  setSelected((previous) =>
-                                    event.target.checked
-                                      ? [...previous, source.key]
-                                      : previous.filter(
-                                          (key) => key !== source.key
-                                        )
-                                  )
-                                }
-                                aria-label={`选择来源${source.name}`}
-                                className='h-4 w-4 accent-green-600'
+                              <DiagnosticSummary
+                                diagnostic={source.diagnostic}
+                                version={source.version}
                               />
                             )}
-                            <div className='min-w-0'>
+                            <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
+                              播放未验证
+                            </p>
+                          </td>
+                          <td className='block px-2 lg:table-cell lg:py-4'>
+                            <div className='flex flex-wrap items-center gap-1'>
+                              {reordering && (
+                                <>
+                                  <button
+                                    type='button'
+                                    className={buttonClass}
+                                    disabled={index === 0 || blocked}
+                                    aria-label={`上移${source.name}`}
+                                    onClick={() => move(source.key, -1)}
+                                  >
+                                    <ArrowUp size={17} aria-hidden='true' />
+                                  </button>
+                                  <button
+                                    type='button'
+                                    className={buttonClass}
+                                    disabled={
+                                      index === sources.length - 1 || blocked
+                                    }
+                                    aria-label={`下移${source.name}`}
+                                    onClick={() => move(source.key, 1)}
+                                  >
+                                    <ArrowDown size={17} aria-hidden='true' />
+                                  </button>
+                                </>
+                              )}
+                              {source.state !== 'archived' && (
+                                <button
+                                  type='button'
+                                  className={buttonClass}
+                                  disabled={blocked || !capability.supported}
+                                  aria-label={`检查${source.name}接口`}
+                                  title={
+                                    !capability.supported
+                                      ? capability.nextStep
+                                      : undefined
+                                  }
+                                  onClick={() =>
+                                    perform({
+                                      action: 'check',
+                                      keys: [source.key],
+                                    })
+                                  }
+                                >
+                                  检查
+                                </button>
+                              )}
                               <button
                                 type='button'
-                                className='min-h-[44px] break-words text-left font-medium text-gray-900 underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-green-500 dark:text-gray-100'
+                                className={buttonClass}
+                                aria-label={`查看${source.name}详情与更多操作`}
                                 onClick={() => openSource(source.key)}
                               >
-                                {source.name}
+                                详情与更多
                               </button>
-                              <p className='break-all text-xs text-gray-500 dark:text-gray-400'>
-                                {sourceHost(source.api)}
-                              </p>
-                            </div>
-                          </div>
-                        </td>
-                        <td className='block px-2 lg:table-cell lg:py-4'>
-                          <span className='mr-2 text-gray-500 lg:hidden'>
-                            使用状态
-                          </span>
-                          <span>{sourceStateLabel[source.state]}</span>
-                        </td>
-                        <td className='block px-2 lg:table-cell lg:py-4'>
-                          {source.unsupportedReason ? (
-                            <div className='space-y-1 text-sm'>
-                              <p className='font-medium text-amber-800 dark:text-amber-300'>
-                                接口不兼容
-                              </p>
-                              <p className='text-gray-600 dark:text-gray-400'>
-                                暂不参与搜索
-                              </p>
-                              <p className='break-words text-xs text-gray-500 dark:text-gray-400'>
-                                {source.unsupportedReason}
-                              </p>
-                            </div>
-                          ) : (
-                            <DiagnosticSummary
-                              diagnostic={source.diagnostic}
-                              version={source.version}
-                            />
-                          )}
-                          <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
-                            播放未验证
-                          </p>
-                        </td>
-                        <td className='block px-2 lg:table-cell lg:py-4'>
-                          <div className='flex flex-wrap items-center gap-1'>
-                            {reordering && (
-                              <>
+                              {source.state === 'archived' && (
                                 <button
                                   type='button'
+                                  disabled={blocked}
                                   className={buttonClass}
-                                  disabled={index === 0 || blocked}
-                                  aria-label={`上移${source.name}`}
-                                  onClick={() => move(source.key, -1)}
-                                >
-                                  <ArrowUp size={17} aria-hidden='true' />
-                                </button>
-                                <button
-                                  type='button'
-                                  className={buttonClass}
-                                  disabled={
-                                    index === sources.length - 1 || blocked
+                                  onClick={() =>
+                                    requestState([source.key], 'paused')
                                   }
-                                  aria-label={`下移${source.name}`}
-                                  onClick={() => move(source.key, 1)}
                                 >
-                                  <ArrowDown size={17} aria-hidden='true' />
+                                  恢复归档
                                 </button>
-                              </>
-                            )}
-                            {source.state !== 'archived' && (
-                              <button
-                                type='button'
-                                className={buttonClass}
-                                disabled={
-                                  blocked || Boolean(source.unsupportedReason)
-                                }
-                                aria-label={`检查${source.name}接口`}
-                                title={
-                                  source.unsupportedReason
-                                    ? '接口不兼容，请修改地址后再检查'
-                                    : undefined
-                                }
-                                onClick={() =>
-                                  perform({
-                                    action: 'check',
-                                    keys: [source.key],
-                                  })
-                                }
-                              >
-                                检查
-                              </button>
-                            )}
-                            <button
-                              type='button'
-                              className={buttonClass}
-                              aria-label={`查看${source.name}详情与更多操作`}
-                              onClick={() => openSource(source.key)}
-                            >
-                              详情与更多
-                            </button>
-                            {source.state === 'archived' && (
-                              <button
-                                type='button'
-                                disabled={blocked}
-                                className={buttonClass}
-                                onClick={() =>
-                                  requestState([source.key], 'paused')
-                                }
-                              >
-                                恢复归档
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               )}
@@ -1054,10 +1280,34 @@ export function VideoSourceConfig(
               <p className='text-sm leading-6 text-gray-600 dark:text-gray-400'>
                 来自已设置的公开渠道。候选接入前不会参与观众搜索；接口检查通过后，播放仍需在影片页验证。
               </p>
+              {replacementFor && (
+                <SourceNotice>
+                  正在为“{replacementFor}
+                  ”查找替代接口。这里只查现有候选；有需要可检查已设置渠道的更新。新的目录请作为新来源接入，原来源标识与观看记录保留。
+                  <button
+                    type='button'
+                    className={buttonClass}
+                    onClick={() => {
+                      setCandidateSearch('');
+                      setCandidateSelection([]);
+                    }}
+                  >
+                    查看全部候选
+                  </button>
+                  <button
+                    type='button'
+                    className={buttonClass}
+                    onClick={() => setReplacementFor(null)}
+                  >
+                    结束替代查找
+                  </button>
+                </SourceNotice>
+              )}
               <div className='flex flex-wrap items-end gap-3'>
                 <label className='min-w-[12rem] flex-1 text-sm'>
                   搜索候选
                   <input
+                    id='source-candidate-search'
                     type='search'
                     placeholder='名称或域名'
                     className={`${controlClass} mt-1 w-full`}
@@ -1380,6 +1630,7 @@ export function VideoSourceConfig(
         run={run}
         onState={requestState}
         onPlan={openPlan}
+        onFindReplacement={findReplacement}
         proposed={proposed}
         operationError={manager.error}
       />
@@ -1438,19 +1689,36 @@ export function VideoSourceConfig(
         }
       >
         {manager.error && <SourceNotice error>{manager.error}</SourceNotice>}
+        {confirmation?.scopeLabel && (
+          <SourceNotice>
+            {confirmation.scopeLabel}，共 {confirmation.keys.length}{' '}
+            项。请核对下面的具体来源。
+          </SourceNotice>
+        )}
         <p className='text-sm leading-6'>
           {confirmation?.state === 'archived'
-            ? '归档会停止后续新搜索与详情读取，保留观看记录。已取得的媒体不会被主动中断；需要新地址时会提示换源。可以恢复归档，恢复后先暂停推荐。'
+            ? '归档会停止后续新搜索与详情读取，保留观看记录。已取得的媒体不会被主动中断；需要新地址时会提示换源。可撤销归档或从归档中恢复，恢复后先暂停推荐。'
             : confirmation?.state === 'active'
-            ? '这些来源将参与新的搜索与选源。接口检查结果与实际播放情况分别记录。'
+            ? '将允许这些来源参与推荐；只有受支持的接口才会参与新的搜索与选源。接口检查结果与实际播放情况分别记录。'
             : '暂停后不再参与新的搜索与自动选源。已打开的影片页面可继续尝试播放与切集。'}
         </p>
+        {confirmation?.state === 'archived' && (
+          <p className='text-sm leading-6 text-gray-600 dark:text-gray-400'>
+            其中{' '}
+            {catalog?.sources.filter(
+              (source) =>
+                confirmation.keys.includes(source.key) &&
+                isSourceSearchable(source)
+            ).length ?? 0}{' '}
+            项目前参与搜索。未检查或一次连接异常不代表永久失效，请按需要归档。
+          </p>
+        )}
         {confirmation &&
           catalog &&
           confirmation.state !== 'active' &&
-          catalog.sources.some((source) => source.state === 'active') &&
+          catalog.sources.some(isSourceSearchable) &&
           catalog.sources
-            .filter((source) => source.state === 'active')
+            .filter(isSourceSearchable)
             .every((source) => confirmation.keys.includes(source.key)) && (
             <SourceNotice>
               这是最后一批参与推荐的来源。操作后新搜索将没有可用来源，请确认这是你的决定。

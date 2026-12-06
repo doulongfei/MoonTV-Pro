@@ -1,4 +1,6 @@
-/** MacCMS JSON metadata contract shared by playback and administrator checks. */
+import { MACCMS_XML_LIMITS, parseMacCmsXml } from './maccms-xml';
+
+/** MacCMS metadata contract shared by playback and administrator checks. */
 export interface MacCmsItem {
   vod_id?: string | number | null;
   vod_name: string;
@@ -13,6 +15,7 @@ export interface MacCmsItem {
 }
 export interface MacCmsResponse {
   list: MacCmsItem[];
+  format?: 'json' | 'xml';
   pagecount?: number | string;
   /** Prevent a filtered multi-item detail response becoming an ambiguous singleton. */
   discardedItems?: number;
@@ -91,13 +94,24 @@ export function buildMacCmsUrl(
 }
 
 export function parseMacCmsResponse(text: string): MacCmsResponse {
+  if (typeof text !== 'string') throw new Error('接口未返回可读取的文本');
+  if (
+    text.length > MACCMS_XML_LIMITS.bytes ||
+    Buffer.byteLength(text, 'utf8') > MACCMS_XML_LIMITS.bytes
+  )
+    throw new Error('接口内容超过 2 MB 上限，已停止解析');
+  const input = text.replace(/^\uFEFF/, '').trimStart();
+  const format = input.startsWith('<') ? 'xml' : 'json';
   let data: unknown;
-  try {
-    data = JSON.parse(text.replace(/^\uFEFF/, ''));
-  } catch {
-    throw new Error(
-      '接口未返回有效的 MacCMS JSON；暂不支持 XML 或网页解析接口'
-    );
+  if (format === 'xml') data = parseMacCmsXml(input);
+  else {
+    try {
+      data = JSON.parse(input);
+    } catch {
+      throw new Error(
+        '接口未返回有效的 MacCMS JSON 或 XML；暂不支持网页解析接口'
+      );
+    }
   }
   if (
     !data ||
@@ -115,6 +129,7 @@ export function parseMacCmsResponse(text: string): MacCmsResponse {
     throw new Error('接口影片列表缺少有效的标题或影片编号，尚不能确认接口兼容');
   return {
     list,
+    format,
     ...(typeof raw.pagecount === 'string' ||
     (typeof raw.pagecount === 'number' && Number.isFinite(raw.pagecount))
       ? { pagecount: raw.pagecount }

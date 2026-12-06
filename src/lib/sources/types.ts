@@ -1,6 +1,30 @@
 /** Shared, browser-safe contracts for the source workbench and durable workers. */
 export type SourceState = 'active' | 'paused' | 'archived';
-export type SourceProtocol = 'maccms-json';
+export type SourceProtocol = 'maccms-json' | 'maccms-xml';
+export type SourceCompatibilityKind =
+  | 'http-api'
+  | 'tvbox-spider'
+  | 'script'
+  | 'relative-address'
+  | 'invalid-address'
+  | 'missing-address'
+  | 'credential-url';
+
+/** Static format support is not evidence that an endpoint or playback works. */
+export interface SourceCompatibility {
+  kind: SourceCompatibilityKind;
+  supported: boolean;
+  title: string;
+  description: string;
+  nextStep: string;
+  endpointLabel: string;
+  protocol?: SourceProtocol;
+}
+
+/** Retains the import format hint without executing or guessing from crawler ext. */
+export interface SourceImportMetadata {
+  type: string | number;
+}
 export type DiagnosticStatus = 'passed' | 'failed' | 'unknown';
 
 export interface SourceOrigin {
@@ -26,6 +50,8 @@ export interface SourceDiagnostic {
   checkedAt: number;
   expiresAt: number;
   vantage: 'server';
+  /** Actual metadata format observed by this version's protocol check. */
+  protocol?: SourceProtocol;
   stages: DiagnosticStage[];
   message: string;
   latencyMs?: number;
@@ -51,6 +77,8 @@ export interface ManagedSource {
   requiresCheck?: boolean;
   /** Preserves manual management intent while excluding incompatible legacy adapters. */
   unsupportedReason?: string;
+  compatibility?: SourceCompatibility;
+  importMetadata?: SourceImportMetadata;
 }
 
 export type CandidateState =
@@ -77,6 +105,8 @@ export interface SourceCandidate {
   lastSeenAt: number;
   updatedAt: number;
   diagnostic?: SourceDiagnostic;
+  compatibility?: SourceCompatibility;
+  importMetadata?: SourceImportMetadata;
 }
 
 export interface ImportEntry {
@@ -91,6 +121,9 @@ export interface ImportEntry {
   candidateId?: string;
   candidateVersion?: number;
   diagnostic?: SourceDiagnostic;
+  protocol?: SourceProtocol;
+  compatibility?: SourceCompatibility;
+  importMetadata?: SourceImportMetadata;
 }
 
 export interface ImportPlan {

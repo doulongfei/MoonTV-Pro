@@ -1,7 +1,7 @@
 import JSON5 from 'json5';
 import { createHash } from 'node:crypto';
 
-import { unsupportedSourceReason } from './capability';
+import { analyzeImportedSourceCompatibility } from './capability';
 import { validatePublicUrl } from './safe-fetch';
 import type {
   ImportEntry,
@@ -108,8 +108,8 @@ export function parseSourceInput(input: string, name?: string): ImportEntry[] {
         return match ? { name: match[1], api: match[2] } : { name, api: line };
       });
   }
-  if (raw.length > 200)
-    throw new SourceRequestError('单次最多导入 200 个来源，请分批操作');
+  if (raw.length > 500)
+    throw new SourceRequestError('单次最多导入 500 个来源，请分批操作');
   return raw.map((item, index) => {
     const row = item && typeof item === 'object' ? item : {};
     const api = typeof row.api === 'string' ? row.api.trim() : '';
@@ -121,24 +121,39 @@ export function parseSourceInput(input: string, name?: string): ImportEntry[] {
       key: typeof row.key === 'string' ? row.key.trim() : undefined,
       kind: 'new',
     };
-    if (
-      (row.type !== undefined && ![1, '1'].includes(row.type as number)) ||
-      /^(csp_|spider|jar:)/i.test(api) ||
-      /\.jar(?:\?|$)/i.test(api)
-    ) {
+    if (row.type !== undefined) {
+      if (
+        !(
+          (typeof row.type === 'number' && Number.isSafeInteger(row.type)) ||
+          (typeof row.type === 'string' && row.type.length <= 32)
+        )
+      )
+        return {
+          ...entry,
+          kind: 'invalid',
+          reason: '来源 type 字段格式不正确',
+        };
+      entry.importMetadata = { type: row.type };
+    }
+    const compatibility = analyzeImportedSourceCompatibility(
+      api,
+      entry.importMetadata
+    );
+    entry.compatibility = compatibility;
+    entry.protocol = compatibility.protocol;
+    if (!compatibility.supported) {
       return {
         ...entry,
-        kind: 'unsupported',
-        reason: '此配置需要 XML 或自定义爬虫，目前仅接入 MacCMS JSON 接口',
+        kind: ['tvbox-spider', 'script'].includes(compatibility.kind)
+          ? 'unsupported'
+          : 'invalid',
+        reason: compatibility.description,
       };
     }
     try {
       const url = validatePublicUrl(api);
       entry.api = url.toString();
       entry.name ||= url.hostname;
-      const unsupported = unsupportedSourceReason(entry.api);
-      if (unsupported)
-        return { ...entry, kind: 'unsupported', reason: unsupported };
       if (entry.detail)
         entry.detail = validatePublicUrl(entry.detail).toString();
     } catch (error) {
@@ -158,9 +173,18 @@ export function classifyEntry(
   catalog: SourceCatalog
 ): ImportEntry {
   if (entry.kind === 'invalid' || entry.kind === 'unsupported') return entry;
-  const unsupported = unsupportedSourceReason(entry.api);
-  if (unsupported)
-    return { ...entry, kind: 'unsupported', reason: unsupported };
+  const compatibility = analyzeImportedSourceCompatibility(
+    entry.api,
+    entry.importMetadata
+  );
+  if (!compatibility.supported)
+    return {
+      ...entry,
+      kind: 'unsupported',
+      compatibility,
+      reason: compatibility.description,
+    };
+  entry = { ...entry, compatibility, protocol: compatibility.protocol };
   const existing = catalog.sources.find((source) =>
     sameEndpoint(source.api, entry.api)
   );
@@ -189,6 +213,32 @@ export function classifyEntry(
   return { ...entry, kind: 'new' };
 }
 
+/** Call after classifyEntry so discovery budgets and insertion share an identity. */
+export function findMatchingSourceCandidate(
+  catalog: SourceCatalog,
+  entry: ImportEntry
+): SourceCandidate | undefined {
+  if (entry.kind === 'invalid') return undefined;
+  return catalog.candidates.find((candidate) => {
+    if (!sameEndpoint(candidate.api, entry.api)) return false;
+    const previousCompatibility = analyzeImportedSourceCompatibility(
+      candidate.api,
+      candidate.importMetadata
+    );
+    if (entry.kind !== 'unsupported') return previousCompatibility.supported;
+    // The same crawler identifier can describe unrelated TVBox entries. It is
+    // not an endpoint identity; retain separate named/keyed original entries.
+    return (
+      !previousCompatibility.supported &&
+      (entry.key
+        ? candidate.suggestedKey === entry.key
+        : candidate.name === (entry.name || '未命名来源')) &&
+      String(candidate.importMetadata?.type ?? '') ===
+        String(entry.importMetadata?.type ?? '')
+    );
+  });
+}
+
 export function upsertCandidate(
   catalog: SourceCatalog,
   entry: ImportEntry,
@@ -197,14 +247,33 @@ export function upsertCandidate(
 ): SourceCandidate | undefined {
   if (entry.kind === 'invalid') return undefined;
   const classified = classifyEntry(entry, catalog);
-  const existing = catalog.candidates.find((candidate) =>
-    sameEndpoint(candidate.api, entry.api)
-  );
+  const existing = findMatchingSourceCandidate(catalog, classified);
   if (existing) {
     existing.origins = mergeOrigins(existing.origins, [origin]);
     existing.lastSeenAt = now;
     existing.existingKey = classified.existingKey;
     if (classified.kind === 'duplicate') existing.state = 'connected';
+    const explicitType = entry.importMetadata?.type;
+    if (
+      origin.kind === 'manual' &&
+      classified.kind === 'new' &&
+      existing.state === 'unsupported' &&
+      explicitType !== undefined &&
+      [0, 1, '0', '1'].includes(explicitType) &&
+      (!existing.importMetadata ||
+        String(existing.importMetadata.type) === String(explicitType))
+    ) {
+      // An explicit manual format correction can repair legacy imports whose
+      // type was discarded. Subscriptions and ignored decisions cannot do this.
+      existing.importMetadata = { type: explicitType };
+      existing.compatibility = classified.compatibility;
+      existing.protocol = classified.protocol;
+      existing.state = 'pending';
+      existing.version++;
+      existing.diagnostic = undefined;
+      existing.message = '格式已重新确认，请检查接口后接入。';
+      existing.updatedAt = now;
+    }
     // Repeated discovery never overwrites an ignored decision or manual name.
     return existing;
   }
@@ -217,7 +286,13 @@ export function upsertCandidate(
   const candidate: SourceCandidate = {
     id: sourceId(
       'candidate',
-      entry.kind === 'unsupported' ? entry.api : endpointIdentity(entry.api)
+      classified.kind === 'unsupported'
+        ? JSON.stringify([
+            entry.api,
+            entry.key || entry.name,
+            String(entry.importMetadata?.type ?? ''),
+          ])
+        : endpointIdentity(entry.api)
     ),
     name: entry.name || '未命名来源',
     api: entry.api,
@@ -229,7 +304,10 @@ export function upsertCandidate(
         : classified.kind === 'unsupported'
         ? 'unsupported'
         : 'pending',
-    protocol: classified.kind === 'unsupported' ? undefined : 'maccms-json',
+    protocol:
+      classified.kind === 'unsupported' ? undefined : classified.protocol,
+    compatibility: classified.compatibility,
+    importMetadata: entry.importMetadata,
     version: 1,
     existingKey: classified.existingKey,
     message: classified.reason,
@@ -262,7 +340,15 @@ export function sourceFromCandidate(
     detail: candidate.detail,
     from: 'custom',
     state,
-    protocol: 'maccms-json',
+    protocol:
+      candidate.protocol ||
+      analyzeImportedSourceCompatibility(
+        candidate.api,
+        candidate.importMetadata
+      ).protocol ||
+      'maccms-json',
+    compatibility: candidate.compatibility,
+    importMetadata: candidate.importMetadata,
     version: 1,
     createdAt: now,
     updatedAt: now,

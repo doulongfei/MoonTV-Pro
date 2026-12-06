@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 
+import { analyzeImportedSourceCompatibility } from '@/lib/sources/capability';
 import type {
   ImportPlan,
   SourceCommand,
@@ -92,6 +93,10 @@ export function SourceInputPanel({
           (item) => item.id === entry.candidateId
         );
         const diagnostic = candidate?.diagnostic ?? entry.diagnostic;
+        const capability = analyzeImportedSourceCompatibility(
+          entry.api,
+          candidate?.importMetadata ?? entry.importMetadata
+        );
         const connected =
           candidate?.state === 'connected' || entry.kind === 'duplicate';
         const changed = Boolean(
@@ -101,6 +106,7 @@ export function SourceInputPanel({
         );
         const eligible =
           entry.kind === 'new' &&
+          capability.supported &&
           !connected &&
           !changed &&
           candidate?.state !== 'ignored' &&
@@ -112,6 +118,7 @@ export function SourceInputPanel({
           connected,
           eligible,
           changed,
+          capability,
         };
       }),
     [data?.catalog.candidates, plan]
@@ -156,6 +163,10 @@ export function SourceInputPanel({
         .filter(
           (candidate) =>
             candidate &&
+            analyzeImportedSourceCompatibility(
+              candidate.api,
+              candidate.importMetadata
+            ).supported &&
             candidate.state !== 'ignored' &&
             candidate.state !== 'connected' &&
             diagnosticText(candidate.diagnostic, candidate.version) !==
@@ -187,6 +198,7 @@ export function SourceInputPanel({
       .filter(
         (entry) =>
           entry.candidate &&
+          entry.capability.supported &&
           !entry.connected &&
           entry.kind !== 'invalid' &&
           entry.kind !== 'unsupported' &&
@@ -258,6 +270,7 @@ export function SourceInputPanel({
   const pendingCount = entries.filter(
     (entry) =>
       entry.candidate &&
+      entry.capability.supported &&
       !entry.connected &&
       !entry.eligible &&
       entry.kind !== 'invalid' &&
@@ -423,8 +436,8 @@ export function SourceInputPanel({
             )}
           </label>
           <p className='text-sm leading-6 text-gray-500 dark:text-gray-400'>
-            当前支持标准 MacCMS JSON
-            接口。有效条目会先保存为候选；重复或无效条目会逐条说明。
+            当前支持标准 MacCMS JSON / XML 接口。TVBox 爬虫、JAR
+            和脚本需要相应执行环境，不能当作普通接口接入。有效条目会先保存为候选；重复或无效条目会逐条说明。
             {mode === 'subscription' &&
               '订阅链接默认仅用于本次导入，接入时可另选加入自动发现。'}
           </p>
@@ -484,18 +497,28 @@ export function SourceInputPanel({
                     {entry.name || `第 ${index + 1} 项`}
                   </p>
                   <p className='break-all text-xs text-gray-500'>
-                    {entry.api ? sourceHost(entry.api) : `第 ${index + 1} 项`} ·{' '}
-                    {entry.connected ? '已接入' : kindNames[entry.kind]}
+                    {entry.api
+                      ? entry.capability.supported
+                        ? sourceHost(entry.api)
+                        : entry.capability.endpointLabel
+                      : `第 ${index + 1} 项`}{' '}
+                    · {entry.connected ? '已接入' : kindNames[entry.kind]}
                   </p>
                   {(entry.reason || entry.candidate?.message) && (
                     <p className='text-sm text-gray-600 dark:text-gray-400'>
                       {entry.candidate?.message ?? entry.reason}
                     </p>
                   )}
-                  <DiagnosticSummary
-                    diagnostic={entry.diagnostic}
-                    version={entry.candidate?.version}
-                  />
+                  {entry.capability.supported ? (
+                    <DiagnosticSummary
+                      diagnostic={entry.diagnostic}
+                      version={entry.candidate?.version}
+                    />
+                  ) : (
+                    <p className='text-sm text-gray-600 dark:text-gray-400'>
+                      {entry.capability.title}
+                    </p>
+                  )}
                   {entry.eligible && (
                     <p className='text-xs text-gray-500'>
                       接口检查通过，播放尚未验证。
