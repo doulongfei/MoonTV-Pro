@@ -3,13 +3,23 @@
 import { Redis } from '@upstash/redis';
 
 import { AdminConfig } from './admin.types';
-import { PLAY_RECORD_CAS_SCRIPT, publicPlayRecord } from './play-record-cas';
 import {
+  AccountConflictError,
+  DOCUMENT_CAS_SCRIPT,
+  documentStorageKey,
+  parseStoredDocument,
+} from './atomic-document';
+import { PLAY_RECORD_CAS_SCRIPT, publicPlayRecord } from './play-record-cas';
+import { awaitWithSignal, throwIfAborted } from './request-control';
+import {
+  AdminAccountChange,
+  DocumentWriteResult,
   Favorite,
   IStorage,
   PlayRecord,
   PlayRecordWriteCondition,
   PlayRecordWriteResult,
+  StoredDocument,
 } from './types';
 import {
   assertValidUsername,
@@ -25,6 +35,83 @@ export class RedisStorage implements IStorage {
 
   constructor() {
     this.client = Redis.fromEnv();
+  }
+
+  async readDocument<T>(name: string): Promise<StoredDocument<T> | null> {
+    return parseStoredDocument<T>(
+      await this.client.get(documentStorageKey(name))
+    );
+  }
+
+  async compareAndSetDocument<T>(
+    name: string,
+    expectedRevision: number | null,
+    next: T
+  ): Promise<DocumentWriteResult<T>> {
+    if (
+      expectedRevision !== null &&
+      (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)
+    ) {
+      throw new Error('Invalid expected document revision');
+    }
+    if (!next || typeof next !== 'object' || Array.isArray(next)) {
+      throw new Error('Invalid next document');
+    }
+    const result = await this.client.eval<[number, string], [number, unknown]>(
+      DOCUMENT_CAS_SCRIPT,
+      [documentStorageKey(name)],
+      [
+        expectedRevision ?? -1,
+        JSON.stringify({
+          ...next,
+          schemaRevision: (expectedRevision ?? 0) + 1,
+        }),
+      ]
+    );
+    return {
+      applied: Number(result[0]) === 1,
+      document: parseStoredDocument<T>(result[1]),
+    };
+  }
+
+  /** Credentials and the permission document commit together, after the revision check. */
+  async compareAndSetAdminAccount(
+    expectedRevision: number,
+    config: AdminConfig,
+    account: AdminAccountChange,
+    signal?: AbortSignal
+  ): Promise<DocumentWriteResult<AdminConfig>> {
+    assertValidUsername(account.username);
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)
+      throw new Error('Invalid expected document revision');
+    const namespace = userNamespace(account.username);
+    const keys = ['admin:config', this.userPwdKey(account.username)];
+    if (account.action === 'delete') {
+      const ownedKeys = await awaitWithSignal(
+        this.client.keys(`${escapeRedisGlob(namespace)}:*`),
+        signal
+      );
+      keys.push(
+        ...ownedKeys.filter(
+          (key) => key.startsWith(`${namespace}:`) && key !== keys[1]
+        )
+      );
+    }
+    throwIfAborted(signal);
+    const result = await this.client.eval<
+      [number, string, string, string],
+      [number, unknown, ('exists' | 'missing')?]
+    >(DOCUMENT_CAS_SCRIPT, keys, [
+      expectedRevision,
+      JSON.stringify({ ...config, schemaRevision: expectedRevision + 1 }),
+      account.action,
+      account.password || '',
+    ]);
+    if (result[2]) throw new AccountConflictError(result[2]);
+    return {
+      applied: Number(result[0]) === 1,
+      document: parseStoredDocument<AdminConfig>(result[1]),
+    };
   }
 
   // ---------- 播放记录 ----------
@@ -129,6 +216,21 @@ export class RedisStorage implements IStorage {
     await this.client.set(this.favKey(userName, key), favorite);
   }
 
+  /** Maintenance can update metadata only while the user's exact favorite still exists. */
+  async compareAndSetFavorite(
+    userName: string,
+    key: string,
+    expected: Favorite,
+    next: Favorite
+  ): Promise<boolean> {
+    const result = await this.client.eval<[string, string], number>(
+      "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end redis.call('SET', KEYS[1], ARGV[2]) return 1",
+      [this.favKey(userName, key)],
+      [JSON.stringify(expected), JSON.stringify(next)]
+    );
+    return Number(result) === 1;
+  }
+
   async getAllFavorites(userName: string): Promise<Record<string, Favorite>> {
     const prefix = `${userNamespace(userName)}:fav:`;
     const pattern = `${escapeRedisGlob(prefix)}*`;
@@ -159,8 +261,10 @@ export class RedisStorage implements IStorage {
 
   async registerUser(userName: string, password: string): Promise<void> {
     assertValidUsername(userName);
-    // 简单存储明文密码，生产环境应加密
-    await this.client.set(this.userPwdKey(userName), password);
+    const created = await this.client.set(this.userPwdKey(userName), password, {
+      nx: true,
+    });
+    if (created !== 'OK') throw new AccountConflictError('exists');
   }
 
   async verifyUser(userName: string, password: string): Promise<boolean> {
@@ -245,16 +349,16 @@ export class RedisStorage implements IStorage {
   }
 
   // ---------- 管理员配置 ----------
-  private adminConfigKey() {
-    return 'admin:config';
-  }
-
   async getAdminConfig(): Promise<AdminConfig | null> {
-    const val = await this.client.get<AdminConfig>(this.adminConfigKey());
-    return val || null;
+    return this.readDocument<AdminConfig>('admin-config');
   }
 
   async setAdminConfig(config: AdminConfig): Promise<void> {
-    await this.client.set(this.adminConfigKey(), config);
+    const result = await this.compareAndSetDocument(
+      'admin-config',
+      config.schemaRevision ?? 0,
+      config
+    );
+    if (!result.applied) throw new Error('管理员配置已更新，请重新读取后重试');
   }
 }

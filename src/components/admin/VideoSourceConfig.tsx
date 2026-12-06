@@ -1,921 +1,1447 @@
-/* eslint-disable @typescript-eslint/no-explicit-any, no-console */
 'use client';
 
 import {
-  closestCenter,
-  DndContext,
-  PointerSensor,
-  TouchSensor,
-  useSensor,
-  useSensors,
-} from '@dnd-kit/core';
-import {
-  restrictToParentElement,
-  restrictToVerticalAxis,
-} from '@dnd-kit/modifiers';
-import {
-  arrayMove,
-  SortableContext,
-  useSortable,
-  verticalListSortingStrategy,
-} from '@dnd-kit/sortable';
-import { CSS } from '@dnd-kit/utilities';
-import {
-  ClipboardPaste,
-  Globe,
+  ArrowDown,
+  ArrowUp,
   GripVertical,
-  RotateCcw,
-  Trash2,
-  Zap,
+  MoreHorizontal,
+  Plus,
+  RefreshCw,
+  Settings,
 } from 'lucide-react';
-import React, { useEffect, useState } from 'react';
-import Swal from 'sweetalert2';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
-import { AdminConfig } from '@/lib/admin.types';
-import { RECOMMENDED_SOURCES } from '@/lib/recommended_sources';
+import type {
+  ImportPlan,
+  SourceCandidate,
+  SourceCommand,
+  SourceState,
+} from '@/lib/sources/types';
+import { useSourceManager } from '@/hooks/useSourceManager';
 
-// 视频源数据类型
-interface DataSource {
-  name: string;
-  key: string;
-  api: string;
-  detail?: string;
-  disabled?: boolean;
-  from: 'config' | 'custom';
-}
+import { DiscoverySettingsPanel } from './sources/DiscoverySettingsPanel';
+import {
+  completeSourceOrder,
+  moveSourceOrder,
+  reconcileSourceOrder,
+} from './sources/order';
+import {
+  SourceDetailsPanel,
+  sourceStateLabel,
+} from './sources/SourceDetailsPanel';
+import { DiagnosticSummary, diagnosticText } from './sources/SourceDiagnostic';
+import { SourceInputPanel } from './sources/SourceInputPanel';
+import {
+  buttonClass,
+  checkedTime,
+  controlClass,
+  primaryClass,
+  sourceHost,
+  SourceNotice,
+  SourcePanel,
+} from './sources/SourcePanel';
+import { SourceTasks } from './sources/SourceTasks';
 
-interface TestResult {
-  loading: boolean;
-  latency?: number;
-  error?: string;
-  status?: number;
-  ok?: boolean;
-}
-
-const showError = (message: string) =>
-  Swal.fire({ icon: 'error', title: '错误', text: message });
-
-// 提取 DraggableRow 组件
-interface DraggableRowProps {
-  source: DataSource;
-  testResult?: TestResult;
-  onTest: (key: string, url: string) => void;
-  onToggleEnable: (key: string) => void;
-  onDelete: (key: string) => void;
-}
-
-const DraggableRow = ({
-  source,
-  testResult,
-  onTest,
-  onToggleEnable,
-  onDelete,
-}: DraggableRowProps) => {
-  const { attributes, listeners, setNodeRef, transform, transition } =
-    useSortable({ id: source.key });
-
-  const style = {
-    transform: CSS.Transform.toString(transform),
-    transition,
-  } as React.CSSProperties;
-
-  return (
-    <tr
-      ref={setNodeRef}
-      style={style}
-      className='hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors select-none group'
-    >
-      <td
-        className='px-2 py-4 cursor-grab text-gray-400'
-        style={{ touchAction: 'none' }}
-        {...attributes}
-        {...listeners}
-      >
-        <GripVertical size={16} />
-      </td>
-      <td className='px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900 dark:text-gray-100'>
-        {source.name}
-      </td>
-      <td className='px-6 py-4 whitespace-nowrap text-sm text-gray-500 dark:text-gray-400'>
-        <code className='bg-gray-100 dark:bg-gray-700 px-1.5 py-0.5 rounded text-xs'>
-          {source.key}
-        </code>
-      </td>
-      <td className='px-6 py-4 whitespace-nowrap text-sm text-gray-500 dark:text-gray-400 max-w-[12rem] truncate'>
-        <span title={source.api}>{source.api}</span>
-      </td>
-      <td className='px-6 py-4 whitespace-nowrap text-sm text-gray-500 dark:text-gray-400'>
-        {testResult?.loading ? (
-          <div className='animate-spin h-4 w-4 border-2 border-green-500 border-t-transparent rounded-full' />
-        ) : testResult?.latency !== undefined ? (
-          <span
-            className={`text-xs font-bold ${ 
-              testResult.latency < 500
-                ? 'text-green-500'
-                : testResult.latency < 1500
-                ? 'text-yellow-500'
-                : 'text-red-500'
-            }`}
-          >
-            {testResult.ok
-              ? `${testResult.latency}ms`
-              : `失败 (${testResult.status || 'ERR'})`}
-          </span>
-        ) : (
-          <button
-            onClick={() => onTest(source.key, source.api)}
-            className='opacity-0 group-hover:opacity-100 text-gray-400 hover:text-green-500 transition-opacity'
-            title='测速'
-          >
-            <Zap size={14} />
-          </button>
-        )}
-      </td>
-      <td className='px-6 py-4 whitespace-nowrap'>
-        <button
-          onClick={() => onToggleEnable(source.key)}
-          className={`px-2.5 py-1 text-xs font-semibold rounded-full transition-colors ${ 
-            !source.disabled
-              ? 'bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-400'
-              : 'bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-400'
-          }`}
-        >
-          {!source.disabled ? '启用中' : '已禁用'}
-        </button>
-      </td>
-      <td className='px-6 py-4 whitespace-nowrap text-right text-sm font-medium space-x-3'>
-        <button
-          onClick={() => onTest(source.key, source.api)}
-          className='text-blue-600 hover:text-blue-900 dark:text-blue-400 dark:hover:text-blue-300'
-        >
-          <RotateCcw size={16} className='inline' />
-        </button>
-        {source.from !== 'config' && (
-          <button
-            onClick={() => onDelete(source.key)}
-            className='text-red-600 hover:text-red-900 dark:text-red-400 dark:hover:text-red-300'
-          >
-            <Trash2 size={16} className='inline' />
-          </button>
-        )}
-      </td>
-    </tr>
-  );
+type View = 'connected' | 'discovery';
+type Panel = 'input' | 'details' | 'settings' | 'confirm' | null;
+type SourceFilter = 'all' | 'attention' | 'paused' | 'archived';
+type OrderDraft = { keys: string[]; revision: number };
+type Confirmation = {
+  keys: string[];
+  state: SourceState;
+  revision: number;
+  returnTo: Panel;
 };
 
-export const VideoSourceConfig = ({
-  config,
-  refreshConfig,
-}: {
-  config: AdminConfig | null;
-  refreshConfig: () => Promise<void>;
-}) => {
-  const [sources, setSources] = useState<DataSource[]>([]);
-  const [showAddForm, setShowAddForm] = useState(false);
-  const [showDiscovery, setShowDiscovery] = useState(false);
-  const [discoveryTab, setDiscoveryTab] = useState<'recommend' | 'cloud'>(
-    'recommend'
+function needsAttention(source: {
+  diagnostic?: Parameters<typeof diagnosticText>[0];
+  version: number;
+  state: SourceState;
+}) {
+  return (
+    source.state !== 'archived' &&
+    diagnosticText(source.diagnostic, source.version) !== '接口检查通过'
   );
-  const [cloudUrl, setCloudUrl] = useState('');
-  const [cloudSources, setCloudSources] = useState<any[]>([]);
-  const [parsing, setParsing] = useState(false);
+}
+function candidateRank(candidate: SourceCandidate): number {
+  return candidate.state === 'ready'
+    ? 0
+    : candidate.existingKey ||
+      candidate.state === 'failed' ||
+      candidate.state === 'unsupported'
+    ? 1
+    : 2;
+}
 
-  const [orderChanged, setOrderChanged] = useState(false);
-  const [testResults, setTestResults] = useState<Record<string, TestResult>>({});
-  const [isTestingAll, setIsTestingAll] = useState(false);
-
-  const [newSource, setNewSource] = useState<DataSource>({
-    name: '',
-    key: '',
-    api: '',
-    detail: '',
-    disabled: false,
-    from: 'custom',
-  });
-
-  const sensors = useSensors(
-    useSensor(PointerSensor, {
-      activationConstraint: {
-        distance: 5,
-      },
-    }),
-    useSensor(TouchSensor, {
-      activationConstraint: {
-        delay: 150,
-        tolerance: 5,
-      },
-    })
+/** Kept compatible with the older embedded admin tab; this workbench owns its reads. */
+export function VideoSourceConfig(
+  legacyProps: { config?: unknown; refreshConfig?: unknown } = {}
+) {
+  void legacyProps;
+  const manager = useSourceManager();
+  const { data, access, execute } = manager;
+  const catalog = data?.catalog;
+  const [view, setView] = useState<View>('connected');
+  const [panel, setPanel] = useState<Panel>(null);
+  const [sourceKey, setSourceKey] = useState<string | null>(null);
+  const [proposed, setProposed] = useState<SourceCandidate | null>(null);
+  const [initialPlan, setInitialPlan] = useState<ImportPlan | null>(null);
+  const [sourceSearch, setSourceSearch] = useState('');
+  const [filter, setFilter] = useState<SourceFilter>('all');
+  const [displaySort, setDisplaySort] = useState<
+    'priority' | 'attention' | 'name'
+  >('priority');
+  const [selected, setSelected] = useState<string[]>([]);
+  const [localNotice, setLocalNotice] = useState<string | null>(null);
+  const [orderDraft, setOrderDraft] = useState<OrderDraft | null>(null);
+  const [reordering, setReordering] = useState(false);
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const [undoId, setUndoId] = useState<string | null>(null);
+  const [candidateSearch, setCandidateSearch] = useState('');
+  const [candidateFilter, setCandidateFilter] = useState<
+    'pending' | 'ignored' | 'connected'
+  >('pending');
+  const [candidateOrder, setCandidateOrder] = useState<string[] | null>(null);
+  const [candidateSelection, setCandidateSelection] = useState<string[]>([]);
+  const [candidateLimit, setCandidateLimit] = useState(50);
+  const blocked = Boolean(
+    manager.busy || manager.uncertain || access !== 'ready'
+  );
+  const availableKeys = useMemo(
+    () =>
+      catalog?.sources
+        .filter((source) => source.state !== 'archived')
+        .map((source) => source.key) ?? [],
+    [catalog?.sources]
   );
 
   useEffect(() => {
-    if (config?.SourceConfig) {
-      setSources(config.SourceConfig);
-      setOrderChanged(false);
-    }
-  }, [config]);
-
-  const callSourceApi = async (body: Record<string, any>) => {
-    const resp = await fetch('/api/admin/source', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...body }),
+    setOrderDraft((previous) => {
+      if (!previous) return previous;
+      const keys = reconcileSourceOrder(previous.keys, availableKeys);
+      return keys.join('\n') === previous.keys.join('\n')
+        ? previous
+        : { ...previous, keys };
     });
+  }, [availableKeys]);
+  useEffect(() => {
+    if (catalog)
+      setCandidateOrder(
+        (previous) =>
+          previous ??
+          [...catalog.candidates]
+            .sort(
+              (a, b) =>
+                candidateRank(a) - candidateRank(b) ||
+                b.firstSeenAt - a.firstSeenAt
+            )
+            .map((candidate) => candidate.id)
+      );
+  }, [catalog]);
 
-    if (!resp.ok) {
-      const data = await resp.json().catch(() => ({}));
-      throw new Error(data.error || `操作失败: ${resp.status}`);
-    }
-
-    await refreshConfig();
+  const run = useCallback(
+    async (command: SourceCommand) => {
+      const revision = data?.catalog.revision;
+      const response = await execute(command);
+      setOrderDraft((previous) =>
+        previous && previous.revision === revision
+          ? { ...previous, revision: response.catalog.revision }
+          : previous
+      );
+      if (response.operation?.undoable && !response.operation.undoneAt)
+        setUndoId(response.operation.id);
+      if (command.action === 'undo') setUndoId(null);
+      return response;
+    },
+    [data?.catalog.revision, execute]
+  );
+  const perform = (command: SourceCommand) => {
+    void run(command).catch(() => undefined);
   };
-
-  const handleParseSubscription = async () => {
-    if (!cloudUrl) return;
-    setParsing(true);
-    setCloudSources([]);
-    try {
-      const resp = await fetch('/api/admin/source', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'parse_subscription', url: cloudUrl }),
-      });
-      const data = await resp.json();
-      if (data.ok) {
-        setCloudSources(data.sources);
-        if (data.sources.length === 0) {
-          Swal.fire({
-            icon: 'warning',
-            title: '未找到有效源',
-            text: '该订阅链接中似乎不包含标准视频源',
-          });
-        }
-      } else {
-        throw new Error(data.error);
-      }
-    } catch (e) {
-      showError(e instanceof Error ? e.message : '解析失败');
-    } finally {
-      setParsing(false);
-    }
-  };
-
-  const handleToggleEnable = (key: string) => {
-    const target = sources.find((s) => s.key === key);
-    if (!target) return;
-    const action = target.disabled ? 'enable' : 'disable';
-    callSourceApi({ action, key }).catch((err) => {
-      showError(err.message);
-    });
-  };
-
-  const handleDelete = (key: string) => {
-    Swal.fire({
-      title: '确认删除?',
-      text: '删除后无法恢复',
-      icon: 'warning',
-      showCancelButton: true,
-      confirmButtonText: '删除',
-      cancelButtonText: '取消',
-      confirmButtonColor: '#dc2626',
-    }).then((result) => {
-      if (result.isConfirmed) {
-        callSourceApi({ action: 'delete', key }).catch((err) => {
-          showError(err.message);
-        });
-      }
-    });
-  };
-
-  const handleAddSource = () => {
-    if (!newSource.name || !newSource.key || !newSource.api) return;
-    callSourceApi({
-      action: 'add',
-      key: newSource.key,
-      name: newSource.name,
-      api: newSource.api,
-      detail: newSource.detail,
-    })
-      .then(() => {
-        setNewSource({
-          name: '',
-          key: '',
-          api: '',
-          detail: '',
-          disabled: false,
-          from: 'custom',
-        });
-        setShowAddForm(false);
-      })
-      .catch((err) => {
-        showError(err.message);
-      });
-  };
-
-  const handleAddDiscoverySource = async (
-    item: (typeof RECOMMENDED_SOURCES)[0]
-  ) => {
-    // 检查是否已存在
-    const exists = sources.some(
-      (s) => s.key === item.key || s.api === item.api
+  const openSource = (key: string, candidateId?: string) => {
+    setSourceKey(key);
+    setProposed(
+      candidateId
+        ? catalog?.candidates.find(
+            (candidate) => candidate.id === candidateId
+          ) ?? null
+        : null
     );
-    if (exists) {
-      Swal.fire({
-        icon: 'info',
-        title: '提示',
-        text: '该源已存在，无需重复添加',
-      });
-      return;
-    }
-
+    setPanel('details');
+  };
+  const openPlan = (plan: ImportPlan) => {
+    setInitialPlan(plan);
+    setPanel('input');
+  };
+  const previewCandidates = async (ids: string[]) => {
     try {
-      await callSourceApi({
-        action: 'add',
-        key: item.key,
-        name: item.name,
-        api: item.api,
+      const response = await run({
+        action: 'preview',
+        format: 'candidates',
+        candidateIds: ids,
       });
-      Swal.fire({
-        icon: 'success',
-        title: '添加成功',
-        toast: true,
-        position: 'top-end',
-        timer: 2000,
-        showConfirmButton: false,
-      });
-    } catch (err) {
-      showError(err instanceof Error ? err.message : '添加失败');
+      if (response.plan) openPlan(response.plan);
+    } catch {
+      /* The persistent operation notice explains the failure. */
     }
   };
-
-  const handleBatchImport = async () => {
-    const { value: text } = await Swal.fire({
-      title: '批量导入视频源',
-      input: 'textarea',
-      inputLabel: '每行一个源，格式：名称,接口地址',
-      inputPlaceholder:
-        '例如:\n极速资源,https://api.jisu.com/api.php/provide/vod/\n卧龙资源,https://api.wolong.com/xml.php',
-      inputAttributes: {
-        autocapitalize: 'off',
-        rows: '10',
-      },
-      showCancelButton: true,
-      confirmButtonText: '导入',
-      cancelButtonText: '取消',
-      width: '600px',
-    });
-
-    if (text) {
-      const lines = text.split('\n').filter((l: string) => l.trim());
-      let successCount = 0;
-      let failCount = 0;
-
-      Swal.fire({
-        title: '正在导入...', 
-        allowOutsideClick: false,
-        didOpen: () => {
-          Swal.showLoading();
-        },
-      });
-
-      for (const line of lines) {
-        const parts = line.split(/[，,]/);
-        if (parts.length >= 2) {
-          const name = parts[0].trim();
-          const api = parts[1].trim();
-          const key = Math.random().toString(36).substring(2, 8); // 随机 key
-
-          try {
-            await callSourceApi({ action: 'add', name, api, key });
-            successCount++;
-          } catch (e) {
-            console.error('导入失败:', line, e);
-            failCount++;
-          }
-        } else {
-          failCount++;
-        }
-      }
-
-      Swal.fire({
-        icon: successCount > 0 ? 'success' : 'error',
-        title: '导入完成',
-        text: `成功: ${successCount}, 失败: ${failCount}`,
-      });
-    }
-  };
-
-  const handleTest = async (key: string, url: string) => {
-    setTestResults((prev) => ({
-      ...prev,
-      [key]: { loading: true },
-    }));
-
-    try {
-      const resp = await fetch('/api/admin/source', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'test', url }),
-      });
-      const data = await resp.json();
-      setTestResults((prev) => ({
-        ...prev,
-        [key]: {
-          loading: false,
-          latency: data.latency,
-          ok: data.ok,
-          status: data.status,
-          error: data.error,
-        },
-      }));
-    } catch (e) {
-      setTestResults((prev) => ({
-        ...prev,
-        [key]: { loading: false, error: '请求失败' },
-      }));
-    }
-  };
-
-  const handleTestAll = async () => {
-    if (isTestingAll) return;
-    setIsTestingAll(true);
-
-    // 并发限制 (浏览器通常对同一域名限制 6 个连接，我们保守设为 5)
-    const CONCURRENCY_LIMIT = 5;
-    const queue = [...sources];
-    const activePromises: Promise<void>[] = [];
-
-    const runNext = async (): Promise<void> => {
-      if (queue.length === 0) return;
-      
-      const source = queue.shift();
-      if (!source) return;
-
-      try {
-        await handleTest(source.key, source.api);
-      } catch (err) {
-        console.error(`Test failed for ${source.name}`, err);
-      } finally {
-        // 递归调用，任务完成后立即补位
-        await runNext();
-      }
-    };
-
-    // 初始化并发池
-    for (let i = 0; i < Math.min(CONCURRENCY_LIMIT, sources.length); i++) {
-      activePromises.push(runNext());
-    }
-
-    await Promise.all(activePromises);
-    setIsTestingAll(false);
-  };
-
-  const handleDragEnd = (event: any) => {
-    const { active, over } = event;
-    if (!over || active.id === over.id) return;
-    const oldIndex = sources.findIndex((s) => s.key === active.id);
-    const newIndex = sources.findIndex((s) => s.key === over.id);
-    setSources((prev) => arrayMove(prev, oldIndex, newIndex));
-    setOrderChanged(true);
-  };
-
-  const handleSaveOrder = () => {
-    const order = sources.map((s) => s.key);
-    callSourceApi({ action: 'sort', order })
-      .then(() => {
-        setOrderChanged(false);
-        Swal.fire({
-          icon: 'success',
-          title: '排序已保存',
-          toast: true,
-          position: 'top-end',
-          timer: 2000,
-          showConfirmButton: false,
-        });
-      })
-      .catch((err) => {
-        showError(err.message);
-      });
-  };
-
-  const handleSortBySpeed = () => {
-    const hasResults = Object.keys(testResults).length > 0;
-    if (!hasResults) {
-      Swal.fire({ icon: 'info', title: '提示', text: '请先点击“一键测速”获取数据' });
-      return;
-    }
-
-    const sorted = [...sources].sort((a, b) => {
-      const resA = testResults[a.key];
-      const resB = testResults[b.key];
-      
-      const isAOk = resA?.ok;
-      const isBOk = resB?.ok;
-
-      if (isAOk && !isBOk) return -1;
-      if (!isAOk && isBOk) return 1;
-      
-      if (isAOk && isBOk) {
-        return (resA.latency || 99999) - (resB.latency || 99999);
-      }
-      return 0;
-    });
-
-    setSources(sorted);
-    setOrderChanged(true);
-    
-    Swal.fire({
-      icon: 'success',
-      title: '已按速度重排',
-      text: '响应最快的源已排到前面，请点击底部按钮保存生效。',
-      timer: 2000,
-      showConfirmButton: false
-    });
-  };
-
-  if (!config) {
-    return (
-      <div className='text-center py-12'>
-        <div className='animate-spin h-8 w-8 border-4 border-green-500 border-t-transparent rounded-full mx-auto mb-4' />
-        <p className='text-gray-500'>正在加载配置...</p>
-      </div>
+  const requestState = (keys: string[], state: SourceState) => {
+    if (!catalog || !keys.length) return;
+    const active = catalog.sources.filter(
+      (source) => source.state === 'active'
     );
-  }
+    const lastActive =
+      state !== 'active' &&
+      active.length > 0 &&
+      active.every((source) => keys.includes(source.key));
+    if (state === 'archived' || keys.length > 1 || lastActive) {
+      setConfirmation({
+        keys,
+        state,
+        revision: catalog.revision,
+        returnTo: panel,
+      });
+      setPanel('confirm');
+    } else perform({ action: 'state', keys, state });
+  };
+  const applyConfirmedState = async () => {
+    if (!confirmation) return;
+    try {
+      await run({
+        action: 'state',
+        keys: confirmation.keys,
+        state: confirmation.state,
+        expectedRevision: confirmation.revision,
+      });
+      setSelected([]);
+      setPanel(confirmation.returnTo);
+      setConfirmation(null);
+    } catch {
+      /* Keep the confirmation and current impact visible. */
+    }
+  };
+  const changeScope = (nextSearch: string, nextFilter: SourceFilter) => {
+    if (selected.length)
+      setLocalNotice('已切换筛选范围，原来的批量选择已清除。');
+    setSelected([]);
+    setSourceSearch(nextSearch);
+    setFilter(nextFilter);
+  };
+  const changeView = (next: View) => {
+    setView(next);
+    setSelected([]);
+    setCandidateSelection([]);
+  };
+  const sources = useMemo(() => {
+    if (!catalog) return [];
+    const keyOrder = orderDraft?.keys ?? availableKeys;
+    let values = [...catalog.sources];
+    if (reordering)
+      return keyOrder
+        .map((key) => values.find((source) => source.key === key))
+        .filter((source): source is NonNullable<typeof source> =>
+          Boolean(source)
+        );
+    values = values.filter(
+      (source) =>
+        (filter === 'archived'
+          ? source.state === 'archived'
+          : source.state !== 'archived') &&
+        (filter !== 'paused' || source.state === 'paused') &&
+        (filter !== 'attention' || needsAttention(source)) &&
+        `${source.name} ${sourceHost(source.api)}`
+          .toLowerCase()
+          .includes(sourceSearch.toLowerCase())
+    );
+    if (displaySort === 'name')
+      values.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+    else if (displaySort === 'attention')
+      values.sort(
+        (a, b) => Number(needsAttention(b)) - Number(needsAttention(a))
+      );
+    else if (orderDraft && filter !== 'archived')
+      values.sort((a, b) => keyOrder.indexOf(a.key) - keyOrder.indexOf(b.key));
+    return values;
+  }, [
+    availableKeys,
+    catalog,
+    displaySort,
+    filter,
+    orderDraft,
+    reordering,
+    sourceSearch,
+  ]);
+  const visibleKeys = sources.map((source) => source.key);
+  const safeSelection = selected.filter((key) => visibleKeys.includes(key));
+  const allSelected =
+    visibleKeys.length > 0 && safeSelection.length === visibleKeys.length;
+  const candidates = useMemo(
+    () =>
+      (candidateOrder ?? [])
+        .map((id) =>
+          catalog?.candidates.find((candidate) => candidate.id === id)
+        )
+        .filter((candidate): candidate is SourceCandidate => Boolean(candidate))
+        .filter(
+          (candidate) =>
+            (candidateFilter === 'ignored'
+              ? candidate.state === 'ignored'
+              : candidateFilter === 'connected'
+              ? candidate.state === 'connected'
+              : candidate.state !== 'ignored' &&
+                candidate.state !== 'connected') &&
+            `${candidate.name} ${sourceHost(candidate.api)}`
+              .toLowerCase()
+              .includes(candidateSearch.toLowerCase())
+        ),
+    [candidateFilter, candidateOrder, candidateSearch, catalog?.candidates]
+  );
+  const newCandidates =
+    catalog?.candidates.filter(
+      (candidate) => !candidateOrder?.includes(candidate.id)
+    ).length ?? 0;
+  const shownCandidates = candidates.slice(0, candidateLimit);
+  const validCandidateSelection = candidateSelection.filter((id) =>
+    shownCandidates.some(
+      (candidate) =>
+        candidate.id === id &&
+        candidate.state !== 'ignored' &&
+        candidate.state !== 'connected'
+    )
+  );
+  const orderConflict = Boolean(
+    orderDraft && catalog && orderDraft.revision !== catalog.revision
+  );
+  const latestUndo = catalog?.operations.find(
+    (operation) =>
+      operation.id === undoId && operation.undoable && !operation.undoneAt
+  );
+  const move = (key: string, direction: -1 | 1) =>
+    setOrderDraft((previous) =>
+      previous
+        ? { ...previous, keys: moveSourceOrder(previous.keys, key, direction) }
+        : previous
+    );
+  const drop = (from: string, to: string) =>
+    setOrderDraft((previous) => {
+      if (!previous || !previous.keys.includes(from) || from === to)
+        return previous;
+      const keys = previous.keys.filter((key) => key !== from);
+      const target = keys.indexOf(to);
+      if (target < 0) return previous;
+      keys.splice(target, 0, from);
+      return { ...previous, keys };
+    });
 
   return (
-    <div className='space-y-6'>
-      {/* 头部操作栏 */}
-      <div className='flex flex-wrap items-center justify-between gap-4'>
-        <div className='flex items-center gap-2'>
-          <button
-            onClick={() => setShowAddForm(!showAddForm)}
-            className='inline-flex items-center px-4 py-2 bg-green-600 hover:bg-green-700 text-white text-sm font-medium rounded-lg transition-colors shadow-sm'
-          >
-            {showAddForm ? '取消' : '添加视频源'}
-          </button>
-          <button
-            onClick={() => setShowDiscovery(true)}
-            className='inline-flex items-center px-4 py-2 bg-purple-600 hover:bg-purple-700 text-white text-sm font-medium rounded-lg transition-colors shadow-sm'
-          >
-            <Globe size={16} className='mr-2' />
-            资源发现
-          </button>
-          <button
-            onClick={handleBatchImport}
-            className='inline-flex items-center px-4 py-2 bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 text-sm font-medium rounded-lg transition-colors shadow-sm'
-          >
-            <ClipboardPaste size={16} className='mr-2' />
-            批量导入
-          </button>
+    <section
+      aria-label='视频源管理工作台'
+      className='space-y-5 text-gray-900 dark:text-gray-100'
+    >
+      {access !== 'ready' ? (
+        <div className='space-y-4 py-8'>
+          {access === 'loading' ? (
+            <p role='status'>正在载入视频源…</p>
+          ) : (
+            <>
+              <SourceNotice error>
+                {access === 'forbidden'
+                  ? '此页面仅供管理员使用。'
+                  : access === 'unauthorized'
+                  ? '登录状态已失效，请重新登录。当前页面的草稿会保留。'
+                  : '暂时无法载入视频源配置。'}
+              </SourceNotice>
+              <div className='flex flex-wrap gap-2'>
+                {access === 'unauthorized' && (
+                  <a
+                    href='/login?redirect=%2Fadmin%2Fsources'
+                    target='_blank'
+                    rel='noopener noreferrer'
+                    className={primaryClass}
+                  >
+                    重新登录（新窗口）
+                  </a>
+                )}
+                <button
+                  type='button'
+                  className={
+                    access === 'forbidden' ? buttonClass : primaryClass
+                  }
+                  onClick={() => void manager.refresh()}
+                >
+                  {access === 'unauthorized' ? '登录后重新载入' : '重试载入'}
+                </button>
+                <a href='/' className={buttonClass}>
+                  返回首页
+                </a>
+              </div>
+            </>
+          )}
         </div>
-        <button
-          onClick={handleSortBySpeed}
-          className='inline-flex items-center px-4 py-2 bg-indigo-50 dark:bg-indigo-900/20 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 dark:hover:bg-indigo-900/40 text-sm font-medium rounded-lg transition-colors border border-indigo-200 dark:border-indigo-800'
-        >
-          <Zap size={16} className='mr-2' />
-          按速度排序
-        </button>
-        <button
-          onClick={handleTestAll}
-          disabled={isTestingAll}
-          className='inline-flex items-center px-4 py-2 bg-blue-50 dark:bg-blue-900/20 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/40 text-sm font-medium rounded-lg transition-colors border border-blue-200 dark:border-blue-800 disabled:opacity-50'
-        >
-          <Zap size={16} className={`mr-2 ${isTestingAll ? 'animate-pulse' : ''}`} />
-          {isTestingAll ? '正在测速...' : '一键测速'}
-        </button>
-      </div>
-
-      {showDiscovery && (
-        <div className='fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4'>
-          <div className='bg-white dark:bg-gray-900 rounded-xl shadow-2xl max-w-2xl w-full max-h-[80vh] flex flex-col border border-gray-200 dark:border-gray-700'>
-            <div className='p-4 border-b border-gray-200 dark:border-gray-700 flex justify-between items-center'>
-              <h3 className='text-lg font-bold text-gray-900 dark:text-gray-100 flex items-center gap-2'>
-                <Globe size={20} className='text-purple-500' />
-                资源发现
-              </h3>
-              <button 
-                onClick={() => setShowDiscovery(false)}
-                className='text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
-              >
-                ✕
-              </button>
+      ) : (
+        <>
+          <div className='flex flex-wrap items-center justify-between gap-3 border-b border-gray-200 pb-3 dark:border-gray-700'>
+            <div
+              role='tablist'
+              aria-label='视频源视图'
+              className='flex gap-2'
+              onKeyDown={(event) => {
+                if (
+                  !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(
+                    event.key
+                  )
+                )
+                  return;
+                event.preventDefault();
+                const next: View =
+                  event.key === 'Home'
+                    ? 'connected'
+                    : event.key === 'End'
+                    ? 'discovery'
+                    : view === 'connected'
+                    ? 'discovery'
+                    : 'connected';
+                changeView(next);
+                document.getElementById(`source-tab-${next}`)?.focus();
+              }}
+            >
+              {(['connected', 'discovery'] as const).map((value) => (
+                <button
+                  key={value}
+                  type='button'
+                  role='tab'
+                  id={`source-tab-${value}`}
+                  aria-controls={`source-view-${value}`}
+                  aria-selected={view === value}
+                  tabIndex={view === value ? 0 : -1}
+                  className={`${buttonClass} ${
+                    view === value
+                      ? 'bg-green-50 text-green-800 dark:bg-green-950/40 dark:text-green-300'
+                      : ''
+                  }`}
+                  onClick={() => changeView(value)}
+                >
+                  {value === 'connected' ? '已接入' : '发现'}
+                </button>
+              ))}
             </div>
-
-            {/* Tab 切换 */}
-            <div className='flex border-b border-gray-200 dark:border-gray-700'>
-              <button
-                onClick={() => setDiscoveryTab('recommend')}
-                className={`flex-1 py-3 text-sm font-medium transition-colors ${ 
-                  discoveryTab === 'recommend'
-                    ? 'text-purple-600 border-b-2 border-purple-600 bg-purple-50/50 dark:bg-purple-900/10'
-                    : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
-                }`}
-              >
-                🔥 热门推荐
-              </button>
-              <button
-                onClick={() => setDiscoveryTab('cloud')}
-                className={`flex-1 py-3 text-sm font-medium transition-colors ${ 
-                  discoveryTab === 'cloud'
-                    ? 'text-purple-600 border-b-2 border-purple-600 bg-purple-50/50 dark:bg-purple-900/10'
-                    : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
-                }`}
-              >
-                ☁️ 云端搜索 (TVBox)
-              </button>
-            </div>
-
-            <div className='flex-1 overflow-y-auto p-4'>
-              {discoveryTab === 'recommend' ? (
-                /* 热门推荐列表 */
-                <div className='grid gap-2'>
-                  {RECOMMENDED_SOURCES.map((source) => {
-                    const isAdded = sources.some(s => s.key === source.key);
-                    return (
-                      <div key={source.key} className='flex items-center justify-between p-3 rounded-lg bg-gray-50 dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors'>
-                        <div>
-                          <div className='font-bold text-gray-900 dark:text-gray-100'>{source.name}</div>
-                          <div className='text-xs text-gray-500 dark:text-gray-400 break-all'>{source.api}</div>
-                        </div>
-                        {isAdded ? (
-                          <span className='px-3 py-1 text-xs font-medium text-gray-500 bg-gray-200 dark:bg-gray-700 rounded-full'>已添加</span>
-                        ) : (
-                          <button
-                            onClick={() => handleAddDiscoverySource(source)}
-                            className='px-3 py-1 text-xs font-medium text-white bg-purple-600 hover:bg-purple-700 rounded-full transition-colors'
-                          >
-                            添加
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+            <div className='flex flex-wrap items-center gap-2'>
+              {view === 'connected' ? (
+                <button
+                  type='button'
+                  className={primaryClass}
+                  disabled={blocked}
+                  onClick={() => setPanel('input')}
+                >
+                  <Plus size={18} aria-hidden='true' />
+                  添加来源
+                </button>
               ) : (
-                /* 云端搜索面板 */
-                <div className='space-y-4'>
-                  <div className='flex gap-2'>
-                    <input
-                      type='text'
-                      placeholder='粘贴 TVBox 接口 / JSON 订阅链接...'
-                      value={cloudUrl}
-                      onChange={(e) => setCloudUrl(e.target.value)}
-                      className='flex-1 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-sm focus:ring-2 focus:ring-purple-500 outline-none'
-                    />
+                <button
+                  type='button'
+                  className={primaryClass}
+                  disabled={blocked}
+                  onClick={() =>
+                    catalog?.channels.some((channel) => channel.enabled)
+                      ? perform({ action: 'discover' })
+                      : setPanel('settings')
+                  }
+                >
+                  <RefreshCw size={16} aria-hidden='true' />
+                  {catalog?.channels.some((channel) => channel.enabled)
+                    ? '检查更新'
+                    : '设置发现渠道'}
+                </button>
+              )}
+              <button
+                type='button'
+                className={buttonClass}
+                onClick={() => setPanel('settings')}
+              >
+                <Settings size={17} aria-hidden='true' />
+                发现设置
+              </button>
+            </div>
+          </div>
+          {manager.error && (
+            <SourceNotice error>
+              {manager.error}
+              {data && ' 当前仍显示上次成功载入的数据。'}
+              <button
+                type='button'
+                className={buttonClass}
+                onClick={() => void manager.refresh()}
+              >
+                重试刷新
+              </button>
+            </SourceNotice>
+          )}
+          {manager.uncertain && (
+            <SourceNotice>
+              {manager.uncertain.message}
+              <div className='mt-2 flex flex-wrap gap-2'>
+                <button
+                  type='button'
+                  className={buttonClass}
+                  disabled={Boolean(manager.busy)}
+                  onClick={() =>
+                    void manager.confirmPending().then((response) => {
+                      if (response?.plan) openPlan(response.plan);
+                    })
+                  }
+                >
+                  再次核对结果
+                </button>
+                <button
+                  type='button'
+                  className={buttonClass}
+                  disabled={Boolean(manager.busy)}
+                  onClick={() =>
+                    void manager
+                      .retryPending()
+                      .then((response) => {
+                        if (response?.plan) openPlan(response.plan);
+                      })
+                      .catch(() => undefined)
+                  }
+                >
+                  安全重试这次操作
+                </button>
+              </div>
+            </SourceNotice>
+          )}
+          {manager.notice && !manager.uncertain && (
+            <SourceNotice>{manager.notice}</SourceNotice>
+          )}
+          {latestUndo && (
+            <SourceNotice>
+              {latestUndo.summary}
+              <button
+                type='button'
+                className={buttonClass}
+                disabled={blocked}
+                onClick={() =>
+                  perform({ action: 'undo', targetOperationId: latestUndo.id })
+                }
+              >
+                撤销这次修改
+              </button>
+            </SourceNotice>
+          )}
+          {localNotice && (
+            <SourceNotice>
+              {localNotice}
+              <button
+                type='button'
+                className={buttonClass}
+                onClick={() => setLocalNotice(null)}
+              >
+                知道了
+              </button>
+            </SourceNotice>
+          )}
+          {catalog && (
+            <SourceTasks
+              jobs={catalog.jobs}
+              busy={blocked}
+              onCommand={(jobId, command) =>
+                perform({ action: 'job', jobId, command })
+              }
+            />
+          )}
+          {orderDraft && view === 'discovery' && (
+            <SourceNotice>
+              有未保存的搜索优先顺序。
+              <button
+                type='button'
+                className={buttonClass}
+                onClick={() => {
+                  setView('connected');
+                  setReordering(true);
+                }}
+              >
+                继续调整
+              </button>
+            </SourceNotice>
+          )}
+          {view === 'connected' ? (
+            <div
+              role='tabpanel'
+              id='source-view-connected'
+              aria-labelledby='source-tab-connected'
+              className='space-y-4'
+            >
+              <div className='flex flex-wrap items-end gap-3'>
+                <label className='min-w-[12rem] flex-1 text-sm'>
+                  搜索来源
+                  <input
+                    type='search'
+                    value={sourceSearch}
+                    disabled={reordering}
+                    className={`${controlClass} mt-1 w-full`}
+                    placeholder='名称或域名'
+                    onChange={(event) =>
+                      changeScope(event.target.value, filter)
+                    }
+                  />
+                </label>
+                <label className='text-sm'>
+                  状态
+                  <select
+                    className={`${controlClass} ml-2`}
+                    value={filter}
+                    disabled={reordering}
+                    onChange={(event) =>
+                      changeScope(
+                        sourceSearch,
+                        event.target.value as SourceFilter
+                      )
+                    }
+                  >
+                    <option value='all'>全部未归档</option>
+                    <option value='attention'>待处理</option>
+                    <option value='paused'>暂停推荐</option>
+                    <option value='archived'>已归档</option>
+                  </select>
+                </label>
+                <label className='text-sm'>
+                  列表显示
+                  <select
+                    value={displaySort}
+                    disabled={reordering}
+                    className={`${controlClass} ml-2`}
+                    onChange={(event) =>
+                      setDisplaySort(event.target.value as typeof displaySort)
+                    }
+                  >
+                    <option value='priority'>管理顺序</option>
+                    <option value='attention'>异常优先</option>
+                    <option value='name'>名称</option>
+                  </select>
+                </label>
+                <details className='relative'>
+                  <summary
+                    className={`${buttonClass} cursor-pointer list-none`}
+                  >
+                    <MoreHorizontal size={18} aria-hidden='true' />
+                    更多操作
+                  </summary>
+                  <div className='absolute right-0 z-10 mt-1 min-w-[13rem] rounded-lg border border-gray-200 bg-white p-2 shadow-lg dark:border-gray-700 dark:bg-gray-900'>
                     <button
-                      onClick={handleParseSubscription}
-                      disabled={parsing || !cloudUrl}
-                      className='px-4 py-2 bg-purple-600 hover:bg-purple-700 disabled:bg-gray-400 text-white text-sm font-medium rounded-lg whitespace-nowrap transition-colors'
+                      type='button'
+                      className={`${buttonClass} w-full justify-start`}
+                      onClick={() => {
+                        setOrderDraft(
+                          (previous) =>
+                            previous ?? {
+                              keys: availableKeys,
+                              revision: catalog?.revision ?? 0,
+                            }
+                        );
+                        setReordering(true);
+                        setSelected([]);
+                      }}
                     >
-                      {parsing ? '解析中...' : '解析'}
+                      调整搜索优先级
+                    </button>
+                    <button
+                      type='button'
+                      className={`${buttonClass} w-full justify-start`}
+                      disabled={blocked || !availableKeys.length}
+                      onClick={() =>
+                        perform({ action: 'check', keys: availableKeys })
+                      }
+                    >
+                      检查全部未归档来源
+                    </button>
+                    <button
+                      type='button'
+                      className={`${buttonClass} w-full justify-start`}
+                      onClick={() => {
+                        setReordering(false);
+                        changeScope('', 'archived');
+                      }}
+                    >
+                      查看归档
+                    </button>
+                    <button
+                      type='button'
+                      className={`${buttonClass} w-full justify-start`}
+                      onClick={() => void manager.refresh()}
+                    >
+                      刷新列表
                     </button>
                   </div>
-
-                  {/* 解析结果列表 */}
-                  {cloudSources.length > 0 && (
-                    <div className='grid gap-2 animate-in fade-in slide-in-from-bottom-2'>
-                      <div className='flex items-center justify-between pb-2'>
-                        <div className='text-xs text-gray-500'>
-                          共发现 {cloudSources.length} 个资源
-                        </div>
+                </details>
+              </div>
+              {reordering && (
+                <SourceNotice>
+                  正在调整全部 {sources.length}{' '}
+                  个未归档来源的搜索优先级。可拖动，或使用每行的上移、下移按钮。只有保存后才会生效。
+                </SourceNotice>
+              )}
+              {!reordering && sources.length > 0 && (
+                <div className='flex flex-wrap items-center gap-2 text-sm'>
+                  <label className='flex min-h-[44px] items-center gap-2'>
+                    <input
+                      type='checkbox'
+                      className='h-4 w-4 accent-green-600'
+                      checked={allSelected}
+                      disabled={blocked}
+                      onChange={(event) =>
+                        setSelected(event.target.checked ? visibleKeys : [])
+                      }
+                    />
+                    全选当前列表（{sources.length} 项）
+                  </label>
+                  {safeSelection.length > 0 && (
+                    <>
+                      <span>已选 {safeSelection.length} 项</span>
+                      {filter === 'archived' ? (
                         <button
-                          onClick={async () => {
-                            const newSources = cloudSources.filter(source => 
-                              !sources.some(s => s.api === source.api || s.key === source.key)
-                            );
-                            
-                            if (newSources.length === 0) {
-                              Swal.fire({ icon: 'info', title: '提示', text: '所有源均已存在，无需添加' });
-                              return;
-                            }
-
-                            const { isConfirmed } = await Swal.fire({
-                              title: '确认添加?',
-                              text: `将批量添加 ${newSources.length} 个新资源 (已自动跳过 ${cloudSources.length - newSources.length} 个重复项)`,
-                              icon: 'question',
-                              showCancelButton: true,
-                              confirmButtonText: '全部添加',
-                              cancelButtonText: '取消'
-                            });
-
-                            if (!isConfirmed) return;
-
-                            let successCount = 0;
-                            let failCount = 0;
-                            
-                            Swal.fire({
-                              title: '正在批量添加...',
-                              html: '请稍候，正在逐个写入配置...',
-                              allowOutsideClick: false,
-                              didOpen: () => {
-                                Swal.showLoading();
-                              }
-                            });
-
-                            // 串行添加以避免数据库锁冲突或请求风暴
-                            for (const source of newSources) {
-                              try {
-                                await callSourceApi({
-                                  action: 'add',
-                                  key: source.key, // 确保 key 唯一性可能需要后端或前端额外处理，这里假设源自带的 key 是可用的
-                                  name: source.name,
-                                  api: source.api,
-                                });
-                                successCount++;
-                              } catch (e) {
-                                console.error('添加失败', source.name, e);
-                                failCount++;
-                              }
-                            }
-
-                            Swal.fire({
-                              icon: successCount > 0 ? 'success' : 'error',
-                              title: '批量添加完成',
-                              text: `成功: ${successCount}, 失败: ${failCount}`,
-                            });
-                          }}
-                          className='px-3 py-1 text-xs font-medium text-white bg-green-600 hover:bg-green-700 rounded-lg transition-colors shadow-sm'
+                          type='button'
+                          disabled={blocked}
+                          className={buttonClass}
+                          onClick={() => requestState(safeSelection, 'paused')}
                         >
-                          一键添加全部 ({cloudSources.length})
+                          恢复归档
                         </button>
-                      </div>
-                      {cloudSources.map((source, idx) => {
-                        // 智能判断是否已添加 (根据 API URL)
-                        const isAdded = sources.some(
-                          (s) => s.api === source.api
-                        );
-                        return (
-                          <div
-                            key={idx}
-                            className='flex items-center justify-between p-3 rounded-lg bg-gray-50 dark:bg-gray-800 border border-gray-100 dark:border-gray-700'
+                      ) : (
+                        <>
+                          <button
+                            type='button'
+                            disabled={blocked}
+                            className={buttonClass}
+                            onClick={() =>
+                              perform({ action: 'check', keys: safeSelection })
+                            }
                           >
-                            <div className='min-w-0 pr-4'>
-                              <div className='font-bold text-gray-900 dark:text-gray-100 truncate'>
-                                {source.name}
-                              </div>
-                              <div className='text-xs text-gray-500 dark:text-gray-400 truncate'>
-                                {source.api}
-                              </div>
-                            </div>
-                            {isAdded ? (
-                              <span className='flex-shrink-0 px-3 py-1 text-xs font-medium text-gray-500 bg-gray-200 dark:bg-gray-700 rounded-full'>
-                                已添加
-                              </span>
-                            ) : (
-                              <button
-                                onClick={() => handleAddDiscoverySource(source)}
-                                className='flex-shrink-0 px-3 py-1 text-xs font-medium text-white bg-green-600 hover:bg-green-700 rounded-full transition-colors'
-                              >
-                                添加
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {/* 空状态提示 */}
-                  {!parsing && cloudSources.length === 0 && (
-                    <div className='text-center py-8 text-gray-400 text-sm'>
-                      <p>支持解析标准 TVBox 接口 JSON</p>
-                      <p className='mt-1'>
-                        试试搜索 &quot;TVBox 接口&quot; 并粘贴地址
-                      </p>
-                    </div>
+                            检查所选
+                          </button>
+                          <button
+                            type='button'
+                            disabled={blocked}
+                            className={buttonClass}
+                            onClick={() =>
+                              requestState(safeSelection, 'paused')
+                            }
+                          >
+                            暂停推荐
+                          </button>
+                          <button
+                            type='button'
+                            disabled={blocked}
+                            className={buttonClass}
+                            onClick={() =>
+                              requestState(safeSelection, 'active')
+                            }
+                          >
+                            恢复推荐
+                          </button>
+                          <button
+                            type='button'
+                            disabled={blocked}
+                            className={buttonClass}
+                            onClick={() =>
+                              requestState(safeSelection, 'archived')
+                            }
+                          >
+                            归档
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type='button'
+                        className={buttonClass}
+                        onClick={() => setSelected([])}
+                      >
+                        清除选择
+                      </button>
+                    </>
                   )}
                 </div>
               )}
+              {!sources.length ? (
+                <div className='space-y-3 py-10 text-center text-sm text-gray-500 dark:text-gray-400'>
+                  <p>
+                    {!catalog?.sources.length
+                      ? '还没有接入视频源。'
+                      : '没有符合当前条件的来源。'}
+                  </p>
+                  {catalog?.sources.length ? (
+                    <button
+                      type='button'
+                      className={buttonClass}
+                      onClick={() => changeScope('', 'all')}
+                    >
+                      清除筛选
+                    </button>
+                  ) : (
+                    <p>使用“添加来源”检查接口并接入。</p>
+                  )}
+                </div>
+              ) : (
+                <table className='block w-full text-left text-sm lg:table'>
+                  <thead className='hidden border-b border-gray-200 text-xs text-gray-500 dark:border-gray-700 lg:table-header-group'>
+                    <tr>
+                      <th className='px-2 py-3'>来源</th>
+                      <th className='px-2 py-3'>使用状态</th>
+                      <th className='px-2 py-3'>接口检查 / 播放证据</th>
+                      <th className='px-2 py-3'>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className='block lg:table-row-group'>
+                    {sources.map((source, index) => (
+                      <tr
+                        key={source.key}
+                        className='grid grid-cols-1 gap-2 border-b border-gray-200 py-4 dark:border-gray-700 lg:table-row'
+                        onDragOver={(event) => {
+                          if (reordering) event.preventDefault();
+                        }}
+                        onDrop={(event) => {
+                          if (reordering) {
+                            event.preventDefault();
+                            drop(
+                              event.dataTransfer.getData('text/source-key'),
+                              source.key
+                            );
+                          }
+                        }}
+                      >
+                        <td className='block px-2 lg:table-cell lg:py-4'>
+                          <div className='flex items-center gap-3'>
+                            {reordering ? (
+                              <span
+                                draggable
+                                onDragStart={(event) => {
+                                  event.dataTransfer.setData(
+                                    'text/source-key',
+                                    source.key
+                                  );
+                                  event.dataTransfer.effectAllowed = 'move';
+                                }}
+                                aria-hidden='true'
+                                className='cursor-grab p-2'
+                              >
+                                <GripVertical size={18} />
+                              </span>
+                            ) : (
+                              <input
+                                type='checkbox'
+                                checked={safeSelection.includes(source.key)}
+                                disabled={blocked}
+                                onChange={(event) =>
+                                  setSelected((previous) =>
+                                    event.target.checked
+                                      ? [...previous, source.key]
+                                      : previous.filter(
+                                          (key) => key !== source.key
+                                        )
+                                  )
+                                }
+                                aria-label={`选择来源${source.name}`}
+                                className='h-4 w-4 accent-green-600'
+                              />
+                            )}
+                            <div className='min-w-0'>
+                              <button
+                                type='button'
+                                className='min-h-[44px] break-words text-left font-medium text-gray-900 underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-green-500 dark:text-gray-100'
+                                onClick={() => openSource(source.key)}
+                              >
+                                {source.name}
+                              </button>
+                              <p className='break-all text-xs text-gray-500 dark:text-gray-400'>
+                                {sourceHost(source.api)}
+                              </p>
+                            </div>
+                          </div>
+                        </td>
+                        <td className='block px-2 lg:table-cell lg:py-4'>
+                          <span className='mr-2 text-gray-500 lg:hidden'>
+                            使用状态
+                          </span>
+                          <span>{sourceStateLabel[source.state]}</span>
+                        </td>
+                        <td className='block px-2 lg:table-cell lg:py-4'>
+                          <DiagnosticSummary
+                            diagnostic={source.diagnostic}
+                            version={source.version}
+                          />
+                          <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
+                            播放未验证
+                          </p>
+                        </td>
+                        <td className='block px-2 lg:table-cell lg:py-4'>
+                          <div className='flex flex-wrap items-center gap-1'>
+                            {reordering && (
+                              <>
+                                <button
+                                  type='button'
+                                  className={buttonClass}
+                                  disabled={index === 0 || blocked}
+                                  aria-label={`上移${source.name}`}
+                                  onClick={() => move(source.key, -1)}
+                                >
+                                  <ArrowUp size={17} aria-hidden='true' />
+                                </button>
+                                <button
+                                  type='button'
+                                  className={buttonClass}
+                                  disabled={
+                                    index === sources.length - 1 || blocked
+                                  }
+                                  aria-label={`下移${source.name}`}
+                                  onClick={() => move(source.key, 1)}
+                                >
+                                  <ArrowDown size={17} aria-hidden='true' />
+                                </button>
+                              </>
+                            )}
+                            {source.state !== 'archived' && (
+                              <button
+                                type='button'
+                                className={buttonClass}
+                                disabled={blocked}
+                                aria-label={`检查${source.name}接口`}
+                                onClick={() =>
+                                  perform({
+                                    action: 'check',
+                                    keys: [source.key],
+                                  })
+                                }
+                              >
+                                检查
+                              </button>
+                            )}
+                            <button
+                              type='button'
+                              className={buttonClass}
+                              aria-label={`查看${source.name}详情与更多操作`}
+                              onClick={() => openSource(source.key)}
+                            >
+                              详情与更多
+                            </button>
+                            {source.state === 'archived' && (
+                              <button
+                                type='button'
+                                disabled={blocked}
+                                className={buttonClass}
+                                onClick={() =>
+                                  requestState([source.key], 'paused')
+                                }
+                              >
+                                恢复归档
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+              {orderDraft && reordering && (
+                <div className='sticky bottom-0 space-y-2 border-t border-gray-200 bg-white py-3 dark:border-gray-700 dark:bg-gray-900'>
+                  {orderConflict && (
+                    <SourceNotice>
+                      配置已被更新，你的排序草稿仍保留。当前保存顺序：
+                      {catalog?.sources
+                        .filter((source) => source.state !== 'archived')
+                        .map((source) => source.name)
+                        .join('、')}
+                      。
+                      <button
+                        type='button'
+                        className={buttonClass}
+                        onClick={() =>
+                          setOrderDraft({
+                            ...orderDraft,
+                            revision: catalog?.revision ?? orderDraft.revision,
+                          })
+                        }
+                      >
+                        已核对，保留草稿继续
+                      </button>
+                    </SourceNotice>
+                  )}
+                  <div className='flex flex-wrap items-center gap-2'>
+                    <span className='mr-2 text-sm'>顺序尚未保存</span>
+                    <button
+                      type='button'
+                      className={primaryClass}
+                      disabled={blocked || orderConflict}
+                      onClick={() =>
+                        void run({
+                          action: 'reorder',
+                          keys: completeSourceOrder(
+                            orderDraft.keys,
+                            catalog?.sources ?? []
+                          ),
+                          expectedRevision: orderDraft.revision,
+                        })
+                          .then(() => {
+                            setOrderDraft(null);
+                            setReordering(false);
+                          })
+                          .catch(() => undefined)
+                      }
+                    >
+                      保存顺序
+                    </button>
+                    <button
+                      type='button'
+                      className={buttonClass}
+                      disabled={Boolean(manager.busy)}
+                      onClick={() => {
+                        setOrderDraft(null);
+                        setReordering(false);
+                      }}
+                    >
+                      放弃更改
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
-            <div className='p-4 border-t border-gray-200 dark:border-gray-700 text-center text-xs text-gray-500'>
-              列表来源于网络公开收集，请遵守当地法律法规
-            </div>
-          </div>
-        </div>
-      )}
-
-      {showAddForm && (
-        <div className='p-6 bg-gray-50 dark:bg-gray-900/50 rounded-xl border border-gray-200 dark:border-gray-700 space-y-4 shadow-inner'>
-          <div className='grid grid-cols-1 sm:grid-cols-2 gap-4'>
-            <div className='space-y-1.5'>
-              <label className='text-xs font-semibold text-gray-500 uppercase px-1'>
-                名称
-              </label>
-              <input
-                type='text'
-                placeholder='如: 极速资源'
-                value={newSource.name}
-                onChange={(e) =>
-                  setNewSource((prev) => ({ ...prev, name: e.target.value }))
-                }
-                className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-green-500 outline-none'
-              />
-            </div>
-            <div className='space-y-1.5'>
-              <label className='text-xs font-semibold text-gray-500 uppercase px-1'>
-                Key (唯一标识)
-              </label>
-              <input
-                type='text'
-                placeholder='如: jisu'
-                value={newSource.key}
-                onChange={(e) =>
-                  setNewSource((prev) => ({ ...prev, key: e.target.value }))
-                }
-                className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-green-500 outline-none'
-              />
-            </div>
-            <div className='sm:col-span-2 space-y-1.5'>
-              <label className='text-xs font-semibold text-gray-500 uppercase px-1'>
-                API 地址
-              </label>
-              <input
-                type='text'
-                placeholder='支持 MacCMS 接口地址 (XML/JSON)'
-                value={newSource.api}
-                onChange={(e) =>
-                  setNewSource((prev) => ({ ...prev, api: e.target.value }))
-                }
-                className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-green-500 outline-none'
-              />
-            </div>
-          </div>
-          <div className='flex justify-end pt-2'>
-            <button
-              onClick={handleAddSource}
-              disabled={!newSource.name || !newSource.key || !newSource.api}
-              className='px-6 py-2 bg-green-600 hover:bg-green-700 disabled:bg-gray-400 text-white font-medium rounded-lg transition-colors'
+          ) : (
+            <div
+              role='tabpanel'
+              id='source-view-discovery'
+              aria-labelledby='source-tab-discovery'
+              className='space-y-4'
             >
-              确认添加
-            </button>
-          </div>
-        </div>
-      )}
-
-      <div className='border border-gray-200 dark:border-gray-700 rounded-xl overflow-hidden bg-white dark:bg-transparent'>
-        <div className='overflow-x-auto max-h-[calc(100vh-350px)]'>
-          <table className='min-w-full divide-y divide-gray-200 dark:divide-gray-700'>
-            <thead className='bg-gray-50 dark:bg-gray-800/50 sticky top-0 z-10'>
-              <tr>
-                <th className='w-10' />
-                <th className='px-6 py-3 text-left text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider'>
-                  名称
-                </th>
-                <th className='px-6 py-3 text-left text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider'>
-                  Key
-                </th>
-                <th className='px-6 py-3 text-left text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider'>
-                  API 接口
-                </th>
-                <th className='px-6 py-3 text-left text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider'>
-                  延迟
-                </th>
-                <th className='px-6 py-3 text-left text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider'>
-                  状态
-                </th>
-                <th className='px-6 py-3 text-right text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider'>
-                  操作
-                </th>
-              </tr>
-            </thead>
-            <DndContext
-              sensors={sensors}
-              collisionDetection={closestCenter}
-              onDragEnd={handleDragEnd}
-              autoScroll={false}
-              modifiers={[restrictToVerticalAxis, restrictToParentElement]}
-            >
-              <SortableContext
-                items={sources.map((s) => s.key)}
-                strategy={verticalListSortingStrategy}
-              >
-                <tbody className='divide-y divide-gray-200 dark:divide-gray-700 bg-white dark:bg-transparent'>
-                  {sources.map((source) => (
-                    <DraggableRow
-                      key={source.key}
-                      source={source}
-                      testResult={testResults[source.key]}
-                      onTest={handleTest}
-                      onToggleEnable={handleToggleEnable}
-                      onDelete={handleDelete}
-                    />
+              <p className='text-sm leading-6 text-gray-600 dark:text-gray-400'>
+                来自已设置的公开渠道。候选接入前不会参与观众搜索；接口检查通过后，播放仍需在影片页验证。
+              </p>
+              <div className='flex flex-wrap items-end gap-3'>
+                <label className='min-w-[12rem] flex-1 text-sm'>
+                  搜索候选
+                  <input
+                    type='search'
+                    placeholder='名称或域名'
+                    className={`${controlClass} mt-1 w-full`}
+                    value={candidateSearch}
+                    onChange={(event) => {
+                      setCandidateSearch(event.target.value);
+                      setCandidateSelection([]);
+                    }}
+                  />
+                </label>
+                <label className='text-sm'>
+                  候选范围
+                  <select
+                    className={`${controlClass} ml-2`}
+                    value={candidateFilter}
+                    onChange={(event) => {
+                      setCandidateFilter(
+                        event.target.value as typeof candidateFilter
+                      );
+                      setCandidateSelection([]);
+                    }}
+                  >
+                    <option value='pending'>待接入与待处理变更</option>
+                    <option value='ignored'>已忽略</option>
+                    <option value='connected'>已接入 / 重复</option>
+                  </select>
+                </label>
+              </div>
+              {newCandidates > 0 && (
+                <SourceNotice>
+                  发现 {newCandidates} 项新候选。
+                  <button
+                    type='button'
+                    className={buttonClass}
+                    onClick={() =>
+                      setCandidateOrder(
+                        [...(catalog?.candidates ?? [])]
+                          .sort(
+                            (a, b) =>
+                              candidateRank(a) - candidateRank(b) ||
+                              b.firstSeenAt - a.firstSeenAt
+                          )
+                          .map((candidate) => candidate.id)
+                      )
+                    }
+                  >
+                    查看更新
+                  </button>
+                </SourceNotice>
+              )}
+              {validCandidateSelection.length > 0 && (
+                <div className='flex flex-wrap items-center gap-2 text-sm'>
+                  <span>已选 {validCandidateSelection.length} 项</span>
+                  <button
+                    type='button'
+                    className={buttonClass}
+                    disabled={blocked}
+                    onClick={() =>
+                      perform({
+                        action: 'check',
+                        candidateIds: validCandidateSelection,
+                      })
+                    }
+                  >
+                    检查所选
+                  </button>
+                  <button
+                    type='button'
+                    className={buttonClass}
+                    disabled={blocked}
+                    onClick={() =>
+                      void previewCandidates(validCandidateSelection)
+                    }
+                  >
+                    预览接入所选
+                  </button>
+                  <button
+                    type='button'
+                    className={buttonClass}
+                    disabled={blocked}
+                    onClick={() =>
+                      perform({
+                        action: 'candidate',
+                        ids: validCandidateSelection,
+                        decision: 'ignore',
+                      })
+                    }
+                  >
+                    忽略所选
+                  </button>
+                </div>
+              )}
+              {!candidates.length ? (
+                <div className='space-y-2 py-8 text-center text-sm text-gray-600 dark:text-gray-400'>
+                  <p>
+                    {candidateSearch
+                      ? '没有符合当前条件的候选。'
+                      : candidateFilter === 'ignored'
+                      ? '没有已忽略的候选。'
+                      : candidateFilter === 'connected'
+                      ? '没有已接入的候选记录。'
+                      : '本轮没有待接入的新来源。'}
+                  </p>
+                  {!catalog?.channels.length && (
+                    <p>设置公开订阅或目录后，系统会检查新来源。</p>
+                  )}
+                  {candidateSearch && (
+                    <button
+                      type='button'
+                      className={buttonClass}
+                      onClick={() => setCandidateSearch('')}
+                    >
+                      清除搜索
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <ul className='divide-y divide-gray-200 dark:divide-gray-700'>
+                  {shownCandidates.map((candidate) => (
+                    <li key={candidate.id} className='flex gap-3 py-4'>
+                      {candidate.state !== 'ignored' &&
+                        candidate.state !== 'connected' && (
+                          <input
+                            type='checkbox'
+                            className='mt-2 h-4 w-4 accent-green-600'
+                            checked={validCandidateSelection.includes(
+                              candidate.id
+                            )}
+                            disabled={blocked}
+                            onChange={(event) =>
+                              setCandidateSelection((previous) =>
+                                event.target.checked
+                                  ? [...previous, candidate.id]
+                                  : previous.filter((id) => id !== candidate.id)
+                              )
+                            }
+                            aria-label={`选择候选${candidate.name}`}
+                          />
+                        )}
+                      <div className='min-w-0 flex-1 space-y-2'>
+                        <div className='flex flex-wrap items-start justify-between gap-3'>
+                          <div>
+                            <h3 className='break-words font-medium'>
+                              {candidate.name}
+                            </h3>
+                            <p className='break-all text-xs text-gray-500'>
+                              {sourceHost(candidate.api)} ·{' '}
+                              {candidate.existingKey
+                                ? '与已接入来源有关'
+                                : '新候选'}
+                            </p>
+                          </div>
+                          <DiagnosticSummary
+                            diagnostic={candidate.diagnostic}
+                            version={candidate.version}
+                          />
+                        </div>
+                        <p className='text-xs text-gray-500 dark:text-gray-400'>
+                          {candidate.origins
+                            .map((origin) => origin.name)
+                            .join('、') || '手动输入'}{' '}
+                          · {checkedTime(candidate.firstSeenAt)}
+                        </p>
+                        {candidate.origins.map((origin, index) =>
+                          (origin.sourceName &&
+                            origin.sourceName !== candidate.name) ||
+                          origin.missingSince !== undefined ? (
+                            <div
+                              key={`${origin.kind}-${index}`}
+                              className='space-y-1 text-xs text-gray-600 dark:text-gray-400'
+                            >
+                              {origin.sourceName &&
+                                origin.sourceName !== candidate.name && (
+                                  <p className='break-words'>
+                                    {origin.name}：订阅名称“{origin.sourceName}
+                                    ”，保留当前候选名称。
+                                  </p>
+                                )}
+                              {origin.missingSince !== undefined && (
+                                <p>
+                                  {origin.name}：上游目录已移除，候选记录保留。
+                                </p>
+                              )}
+                            </div>
+                          ) : null
+                        )}
+                        {candidate.message && (
+                          <p className='text-sm text-gray-600 dark:text-gray-400'>
+                            {candidate.message}
+                          </p>
+                        )}
+                        {candidate.state === 'unsupported' && (
+                          <p className='text-sm'>
+                            暂不支持这种接口格式，可保留候选供后续处理。
+                          </p>
+                        )}
+                        <div className='flex flex-wrap gap-2'>
+                          {candidate.state === 'ignored' ? (
+                            <button
+                              type='button'
+                              className={buttonClass}
+                              disabled={blocked}
+                              onClick={() =>
+                                perform({
+                                  action: 'candidate',
+                                  ids: [candidate.id],
+                                  decision: 'restore',
+                                })
+                              }
+                            >
+                              恢复处理
+                            </button>
+                          ) : candidate.state === 'connected' ? (
+                            candidate.existingKey && (
+                              <button
+                                type='button'
+                                className={buttonClass}
+                                onClick={() =>
+                                  openSource(candidate.existingKey as string)
+                                }
+                              >
+                                查看现有来源
+                              </button>
+                            )
+                          ) : (
+                            <>
+                              {candidate.existingKey ? (
+                                <button
+                                  type='button'
+                                  className={buttonClass}
+                                  onClick={() =>
+                                    openSource(
+                                      candidate.existingKey as string,
+                                      candidate.id
+                                    )
+                                  }
+                                >
+                                  比较变更
+                                </button>
+                              ) : candidate.state === 'ready' ? (
+                                <button
+                                  type='button'
+                                  className={buttonClass}
+                                  disabled={blocked}
+                                  onClick={() =>
+                                    void previewCandidates([candidate.id])
+                                  }
+                                >
+                                  查看并接入
+                                </button>
+                              ) : (
+                                candidate.state !== 'unsupported' && (
+                                  <button
+                                    type='button'
+                                    className={buttonClass}
+                                    disabled={blocked}
+                                    onClick={() =>
+                                      perform({
+                                        action: 'check',
+                                        candidateIds: [candidate.id],
+                                      })
+                                    }
+                                  >
+                                    {candidate.diagnostic
+                                      ? '重试接口检查'
+                                      : '检查接口'}
+                                  </button>
+                                )
+                              )}
+                              <button
+                                type='button'
+                                className={buttonClass}
+                                disabled={blocked}
+                                onClick={() =>
+                                  perform({
+                                    action: 'candidate',
+                                    ids: [candidate.id],
+                                    decision: 'ignore',
+                                  })
+                                }
+                              >
+                                忽略
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </li>
                   ))}
-                </tbody>
-              </SortableContext>
-            </DndContext>
-          </table>
-        </div>
-      </div>
-
-      {orderChanged && (
-        <div className='flex justify-end p-4 bg-blue-50 dark:bg-blue-900/10 rounded-xl border border-blue-100 dark:border-blue-900/30 animate-in fade-in slide-in-from-bottom-2'>
-          <button
-            onClick={handleSaveOrder}
-            className='px-6 py-2 text-sm font-bold bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-all shadow-md active:scale-95'
-          >
-            保存排序更改
-          </button>
-        </div>
+                </ul>
+              )}
+              {candidates.length > candidateLimit && (
+                <button
+                  type='button'
+                  className={buttonClass}
+                  onClick={() => setCandidateLimit((previous) => previous + 50)}
+                >
+                  显示更多候选（还有 {candidates.length - candidateLimit} 项）
+                </button>
+              )}
+            </div>
+          )}
+        </>
       )}
-    </div>
+      <SourceInputPanel
+        open={panel === 'input' && access === 'ready'}
+        onClose={() => setPanel(null)}
+        data={data}
+        busy={blocked}
+        run={run}
+        initialPlan={initialPlan}
+        onOpenSource={openSource}
+      />
+      <SourceDetailsPanel
+        open={panel === 'details' && access === 'ready'}
+        sourceKey={sourceKey}
+        data={data}
+        busy={blocked}
+        onClose={() => setPanel(null)}
+        run={run}
+        onState={requestState}
+        onPlan={openPlan}
+        proposed={proposed}
+        operationError={manager.error}
+      />
+      <DiscoverySettingsPanel
+        open={panel === 'settings' && access === 'ready'}
+        onClose={() => setPanel(null)}
+        data={data}
+        busy={blocked}
+        run={run}
+      />
+      <SourcePanel
+        open={panel === 'confirm' && access === 'ready'}
+        onClose={() => {
+          setPanel(confirmation?.returnTo ?? null);
+          setConfirmation(null);
+        }}
+        title={
+          confirmation?.state === 'archived'
+            ? '确认归档来源'
+            : confirmation?.state === 'active'
+            ? '确认恢复推荐'
+            : '确认暂停推荐'
+        }
+        footer={
+          <>
+            <button
+              type='button'
+              className={primaryClass}
+              disabled={
+                blocked ||
+                !confirmation ||
+                confirmation.revision !== catalog?.revision
+              }
+              onClick={() => void applyConfirmedState()}
+            >
+              确认
+              {confirmation?.state === 'archived'
+                ? '归档'
+                : confirmation?.state === 'active'
+                ? '恢复推荐'
+                : '暂停推荐'}{' '}
+              {confirmation?.keys.length ?? 0} 项
+            </button>
+            <button
+              type='button'
+              className={buttonClass}
+              disabled={Boolean(manager.busy)}
+              onClick={() => {
+                setPanel(confirmation?.returnTo ?? null);
+                setConfirmation(null);
+              }}
+            >
+              取消
+            </button>
+          </>
+        }
+      >
+        {manager.error && <SourceNotice error>{manager.error}</SourceNotice>}
+        <p className='text-sm leading-6'>
+          {confirmation?.state === 'archived'
+            ? '归档会停止后续新搜索与详情读取，保留观看记录。已取得的媒体不会被主动中断；需要新地址时会提示换源。可以恢复归档，恢复后先暂停推荐。'
+            : confirmation?.state === 'active'
+            ? '这些来源将参与新的搜索与选源。接口检查结果与实际播放情况分别记录。'
+            : '暂停后不再参与新的搜索与自动选源。已打开的影片页面可继续尝试播放与切集。'}
+        </p>
+        {confirmation &&
+          catalog &&
+          confirmation.state !== 'active' &&
+          catalog.sources.some((source) => source.state === 'active') &&
+          catalog.sources
+            .filter((source) => source.state === 'active')
+            .every((source) => confirmation.keys.includes(source.key)) && (
+            <SourceNotice>
+              这是最后一批参与推荐的来源。操作后新搜索将没有可用来源，请确认这是你的决定。
+            </SourceNotice>
+          )}
+        <ul className='space-y-1 text-sm'>
+          {confirmation?.keys.map((key) => (
+            <li key={key}>
+              {catalog?.sources.find((source) => source.key === key)?.name ??
+                '来源已更新'}
+            </li>
+          ))}
+        </ul>
+        {confirmation && confirmation.revision !== catalog?.revision && (
+          <SourceNotice>
+            配置已更新。请重新核对上面的来源范围与影响。
+            <button
+              type='button'
+              className={buttonClass}
+              onClick={() =>
+                setConfirmation({
+                  ...confirmation,
+                  revision: catalog?.revision ?? confirmation.revision,
+                })
+              }
+            >
+              已核对，继续此操作
+            </button>
+          </SourceNotice>
+        )}
+      </SourcePanel>
+    </section>
   );
-};
+}

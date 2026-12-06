@@ -49,6 +49,37 @@ describe('source selection without background probes', () => {
     ).toBeUndefined();
   });
 
+  it('never automatically selects paused or archived sources, even with remembered success or an explicit preference', () => {
+    const paused = { ...source('paused'), source_state: 'paused' as const };
+    const archived = {
+      ...source('archived'),
+      source_state: 'archived' as const,
+    };
+    const active = source('active');
+    const now = 1_800_000_000_000;
+    recordSuccessfulSource({ ...paused, episodeNumber: 1 }, now);
+    expect(
+      selectInitialSource(
+        [paused, archived, active],
+        {
+          title: '测试剧',
+          year: '2026',
+          episodeNumber: 1,
+          preferredSource: 'paused',
+          preferredId: 'paused',
+        },
+        now
+      )?.source
+    ).toBe('active');
+    expect(
+      selectInitialSource(
+        [paused, archived],
+        { title: '测试剧', year: '2026', episodeNumber: 1 },
+        now
+      )
+    ).toBeUndefined();
+  });
+
   it('keeps input order and honors an explicit source before remembered success', () => {
     const candidates = Object.freeze([source('first'), source('second')]);
     const now = 1_800_000_000_000;

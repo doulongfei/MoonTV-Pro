@@ -1,4 +1,12 @@
 {
+  "crons": [{ "path": "/api/cron/sources", "schedule": "0 3 * * *" }],
+  "functions": {
+    "src/app/api/queues/sources/route.ts": {
+      "experimentalTriggers": [
+        { "type": "queue/v2beta", "topic": "moontv-source-jobs" }
+      ]
+    }
+  },
   "headers": [
     {
       "source": "/fonts/inter-var-latin.woff2",

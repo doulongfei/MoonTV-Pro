@@ -1,4 +1,6 @@
 export interface AdminConfig {
+  /** Atomic storage revision; missing on a legacy document means zero. */
+  schemaRevision?: number;
   SiteConfig: {
     SiteName: string;
     Announcement: string;

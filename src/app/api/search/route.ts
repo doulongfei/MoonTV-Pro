@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 
-import { availableApiSites, getConfig } from '@/lib/config';
+import { getAvailableApiSites, getConfig } from '@/lib/config';
 import { createRequestScope, throwIfAborted } from '@/lib/request-control';
 import { searchSources, sourceCacheScope } from '@/lib/search-service';
 import { completeSearch, SEARCH_DEADLINE_MS } from '@/lib/search-types';
@@ -19,7 +19,7 @@ export async function GET(request: Request) {
   const results: SearchResult[] = [];
   try {
     const config = await getConfig(scope.signal);
-    const sites = availableApiSites(config);
+    const sites = await getAvailableApiSites(scope.signal);
     throwIfAborted(scope.signal);
     const summary = await searchSources(sites, query, {
       signal: scope.signal,

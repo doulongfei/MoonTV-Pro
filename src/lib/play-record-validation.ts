@@ -65,6 +65,7 @@ export function parsePlayRecordWrite(value: unknown): {
     'episode_title',
     'episode_key',
     'play_source',
+    'play_group_id',
   ]) {
     if (input[key] !== undefined && !text(key)) return null;
   }
@@ -122,6 +123,9 @@ export function parsePlayRecordWrite(value: unknown): {
       : {}),
     ...(input.play_source !== undefined
       ? { play_source: input.play_source as string }
+      : {}),
+    ...(input.play_group_id !== undefined
+      ? { play_group_id: input.play_group_id as string }
       : {}),
     ...(typeof input.completed === 'boolean'
       ? { completed: input.completed }

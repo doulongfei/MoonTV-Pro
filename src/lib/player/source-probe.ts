@@ -1,3 +1,4 @@
+import { selectPlayGroup } from '@/lib/player/play-groups';
 import { probePlaybackUrl, SourceProbeError } from '@/lib/player/probe';
 import {
   getEpisodeUrl,
@@ -32,7 +33,9 @@ async function refreshDetail(source: SearchResult, signal: AbortSignal) {
     if (!response.ok)
       throw new SourceProbeError(
         'network',
-        response.status === 401
+        response.status === 410
+          ? '这条线路已归档，请选择其他线路'
+          : response.status === 401
           ? '登录已失效，请重新登录后检测'
           : '未能刷新播放地址，尚未检测视频；仍可直接尝试播放'
       );
@@ -46,7 +49,17 @@ async function refreshDetail(source: SearchResult, signal: AbortSignal) {
       !Array.isArray(detail.episodes)
     )
       throw new SourceProbeError('network', '线路详情不完整，尚未检测视频');
-    return detail;
+    const selected = selectPlayGroup(
+      detail,
+      source.play_group_id,
+      source.play_source
+    );
+    if (!selected)
+      throw new SourceProbeError(
+        'media',
+        '所选播放组已不可用，未进行视频检测；请重新选择线路'
+      );
+    return selected;
   } catch (error) {
     if (signal.aborted) throw new SourceProbeError('aborted', '检测已取消');
     if (timedOut)

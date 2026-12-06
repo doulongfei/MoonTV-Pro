@@ -1,190 +1,165 @@
-/* eslint-disable no-console */
-
 import { NextRequest, NextResponse } from 'next/server';
 
+import { adminErrorResponse, requireCron } from '@/lib/admin-auth';
 import { db } from '@/lib/db';
 import { fetchVideoDetail } from '@/lib/fetchVideoDetail';
-import { SearchResult } from '@/lib/types';
+import {
+  awaitWithSignal,
+  createRequestScope,
+  throwIfAborted,
+} from '@/lib/request-control';
+import type { SearchResult } from '@/lib/types';
 
-// export const runtime = 'edge';
+export const maxDuration = 60;
 
+interface RefreshSummary {
+  processed: number;
+  updated: number;
+  skipped: number;
+  errors: number;
+  partial: boolean;
+}
+
+/** The scheduler receives the actual result. Nothing is detached after returning a response. */
 export async function GET(request: NextRequest) {
-  console.log(request.url);
   try {
-    console.log('Cron job triggered:', new Date().toISOString());
-
-    refreshRecordAndFavorites();
-
-    return NextResponse.json({
-      success: true,
-      message: 'Cron job executed successfully',
-      timestamp: new Date().toISOString(),
-    });
-  } catch (error) {
-    console.error('Cron job failed:', error);
-
+    requireCron(request);
+    const scope = createRequestScope(request.signal, 55_000);
+    const summary: RefreshSummary = {
+      processed: 0,
+      updated: 0,
+      skipped: 0,
+      errors: 0,
+      partial: false,
+    };
+    try {
+      if (
+        (process.env.NEXT_PUBLIC_STORAGE_TYPE || 'localstorage') !==
+        'localstorage'
+      ) {
+        await refreshRecordAndFavorites(scope.signal, summary);
+      }
+    } catch (error) {
+      if (scope.signal.aborted) summary.partial = true;
+      else throw error;
+    } finally {
+      scope.dispose();
+    }
+    if (summary.errors) summary.partial = true;
     return NextResponse.json(
       {
-        success: false,
-        message: 'Cron job failed',
-        error: error instanceof Error ? error.message : 'Unknown error',
+        success: !summary.partial && summary.errors === 0,
+        state: summary.partial || summary.errors ? 'partial' : 'completed',
+        ...summary,
         timestamp: new Date().toISOString(),
       },
-      { status: 500 }
+      { headers: { 'Cache-Control': 'no-store' } }
     );
+  } catch (error) {
+    return adminErrorResponse(error, '刷新观看记录和收藏失败');
   }
 }
 
-async function refreshRecordAndFavorites() {
-  if (
-    (process.env.NEXT_PUBLIC_STORAGE_TYPE || 'localstorage') === 'localstorage'
-  ) {
-    console.log('跳过刷新：当前使用 localstorage 存储模式');
-    return;
-  }
-
-  try {
-    const users = await db.getAllUsers();
-    if (process.env.USERNAME && !users.includes(process.env.USERNAME)) {
-      users.push(process.env.USERNAME);
+async function refreshRecordAndFavorites(
+  signal: AbortSignal,
+  summary: RefreshSummary
+) {
+  const users = await awaitWithSignal(db.getAllUsers(), signal);
+  if (process.env.USERNAME && !users.includes(process.env.USERNAME))
+    users.push(process.env.USERNAME);
+  const details = new Map<string, Promise<SearchResult>>();
+  const getDetail = (source: string, id: string) => {
+    const key = source + '+' + id;
+    let pending = details.get(key);
+    if (!pending) {
+      pending = fetchVideoDetail({ source, id, signal });
+      details.set(key, pending);
     }
-    // 函数级缓存：key 为 `${source}+${id}`，值为 Promise<VideoDetail | null>
-    const detailCache = new Map<string, Promise<SearchResult | null>>();
-
-    // 获取详情 Promise（带缓存和错误处理）
-    const getDetail = async (
-      source: string,
-      id: string,
-      fallbackTitle: string
-    ): Promise<SearchResult | null> => {
-      const key = `${source}+${id}`;
-      let promise = detailCache.get(key);
-      if (!promise) {
-        promise = fetchVideoDetail({
-          source,
-          id,
-          fallbackTitle: fallbackTitle.trim(),
-        })
-          .then((detail) => {
-            // 成功时才缓存结果
-            const successPromise = Promise.resolve(detail);
-            detailCache.set(key, successPromise);
-            return detail;
-          })
-          .catch((err) => {
-            console.error(`获取视频详情失败 (${source}+${id}):`, err);
-            return null;
-          });
+    return awaitWithSignal(pending, signal);
+  };
+  for (const user of users) {
+    throwIfAborted(signal);
+    const records = await awaitWithSignal(db.getAllPlayRecords(user), signal);
+    for (const [key, record] of Object.entries(records)) {
+      if (summary.processed >= 500) {
+        summary.partial = true;
+        return;
       }
-      return promise;
-    };
-
-    for (const user of users) {
-      console.log(`开始处理用户: ${user}`);
-
-      // 播放记录
-      try {
-        const playRecords = await db.getAllPlayRecords(user);
-        const totalRecords = Object.keys(playRecords).length;
-        let processedRecords = 0;
-
-        for (const [key, record] of Object.entries(playRecords)) {
-          try {
-            const [source, id] = key.split('+');
-            if (!source || !id) {
-              console.warn(`跳过无效的播放记录键: ${key}`);
-              continue;
-            }
-
-            const detail = await getDetail(source, id, record.title);
-            if (!detail) {
-              console.warn(`跳过无法获取详情的播放记录: ${key}`);
-              continue;
-            }
-
-            const episodeCount = detail.episodes?.length || 0;
-            if (episodeCount > 0 && episodeCount !== record.total_episodes) {
-              await db.savePlayRecord(user, source, id, {
-                ...record,
-                title: detail.title || record.title,
-                source_name: record.source_name,
-                cover: detail.poster || record.cover,
-                index: record.index,
-                total_episodes: episodeCount,
-                play_time: record.play_time,
-                year: detail.year || record.year,
-                total_time: record.total_time,
-                save_time: record.save_time,
-                search_title: record.search_title,
-              });
-              console.log(
-                `更新播放记录: ${record.title} (${record.total_episodes} -> ${episodeCount})`
-              );
-            }
-
-            processedRecords++;
-          } catch (err) {
-            console.error(`处理播放记录失败 (${key}):`, err);
-            // 继续处理下一个记录
-          }
-        }
-
-        console.log(`播放记录处理完成: ${processedRecords}/${totalRecords}`);
-      } catch (err) {
-        console.error(`获取用户播放记录失败 (${user}):`, err);
+      throwIfAborted(signal);
+      summary.processed++;
+      const [source, id, ...extra] = key.split('+');
+      if (!source || !id || extra.length) {
+        summary.skipped++;
+        continue;
       }
-
-      // 收藏
       try {
-        const favorites = await db.getAllFavorites(user);
-        const totalFavorites = Object.keys(favorites).length;
-        let processedFavorites = 0;
-
-        for (const [key, fav] of Object.entries(favorites)) {
-          try {
-            const [source, id] = key.split('+');
-            if (!source || !id) {
-              console.warn(`跳过无效的收藏键: ${key}`);
-              continue;
-            }
-
-            const favDetail = await getDetail(source, id, fav.title);
-            if (!favDetail) {
-              console.warn(`跳过无法获取详情的收藏: ${key}`);
-              continue;
-            }
-
-            const favEpisodeCount = favDetail.episodes?.length || 0;
-            if (favEpisodeCount > 0 && favEpisodeCount !== fav.total_episodes) {
-              await db.saveFavorite(user, source, id, {
-                title: favDetail.title || fav.title,
-                source_name: fav.source_name,
-                cover: favDetail.poster || fav.cover,
-                year: favDetail.year || fav.year,
-                total_episodes: favEpisodeCount,
-                save_time: fav.save_time,
-                search_title: fav.search_title,
-              });
-              console.log(
-                `更新收藏: ${fav.title} (${fav.total_episodes} -> ${favEpisodeCount})`
-              );
-            }
-
-            processedFavorites++;
-          } catch (err) {
-            console.error(`处理收藏失败 (${key}):`, err);
-            // 继续处理下一个收藏
-          }
+        const detail = await getDetail(source, id);
+        const count = detail.episodes.length;
+        if (!count || count === record.total_episodes) {
+          summary.skipped++;
+          continue;
         }
-
-        console.log(`收藏处理完成: ${processedFavorites}/${totalFavorites}`);
-      } catch (err) {
-        console.error(`获取用户收藏失败 (${user}):`, err);
+        throwIfAborted(signal);
+        const result = await awaitWithSignal(
+          db.compareAndSetPlayRecord(
+            user,
+            source,
+            id,
+            {
+              ...record,
+              title: detail.title || record.title,
+              cover: detail.poster || record.cover,
+              year: detail.year || record.year,
+              total_episodes: count,
+            },
+            { expectedRevision: record.revision ?? 0 }
+          ),
+          signal
+        );
+        if (result.applied) summary.updated++;
+        else summary.skipped++;
+      } catch (error) {
+        throwIfAborted(signal);
+        summary.errors++;
       }
     }
-
-    console.log('刷新播放记录/收藏任务完成');
-  } catch (err) {
-    console.error('刷新播放记录/收藏任务启动失败', err);
+    const favorites = await awaitWithSignal(db.getAllFavorites(user), signal);
+    for (const [key, favorite] of Object.entries(favorites)) {
+      if (summary.processed >= 500) {
+        summary.partial = true;
+        return;
+      }
+      throwIfAborted(signal);
+      summary.processed++;
+      const [source, id, ...extra] = key.split('+');
+      if (!source || !id || extra.length) {
+        summary.skipped++;
+        continue;
+      }
+      try {
+        const detail = await getDetail(source, id);
+        const count = detail.episodes.length;
+        if (!count || count === favorite.total_episodes) {
+          summary.skipped++;
+          continue;
+        }
+        throwIfAborted(signal);
+        const updated = await awaitWithSignal(
+          db.refreshFavoriteIfUnchanged(user, source, id, favorite, {
+            ...favorite,
+            title: detail.title || favorite.title,
+            cover: detail.poster || favorite.cover,
+            year: detail.year || favorite.year,
+            total_episodes: count,
+          }),
+          signal
+        );
+        if (updated) summary.updated++;
+        else summary.skipped++;
+      } catch (error) {
+        throwIfAborted(signal);
+        summary.errors++;
+      }
+    }
   }
 }

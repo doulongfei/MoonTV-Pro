@@ -7,6 +7,7 @@ export interface PlaybackEntry {
   type: string;
   episode: number;
   aggregate: boolean;
+  group: string;
 }
 
 export function readPlaybackEntry(
@@ -25,6 +26,7 @@ export function readPlaybackEntry(
         ? requestedEpisode
         : 0,
     aggregate: ['true', '1'].includes(params.get('prefer') || ''),
+    group: params.get('group') || '',
   };
 }
 

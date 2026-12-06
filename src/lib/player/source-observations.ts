@@ -7,7 +7,12 @@ import type { SearchResult } from '@/lib/types';
 
 type ObservationSource = Pick<
   SearchResult,
-  'source' | 'id' | 'episodes' | 'episode_titles' | 'play_source'
+  | 'source'
+  | 'id'
+  | 'episodes'
+  | 'episode_titles'
+  | 'play_source'
+  | 'play_group_id'
 >;
 
 export interface SourceProbeObservation {
@@ -43,7 +48,7 @@ export function sourceObservationKey(
     source.source,
     source.id,
     episodeScope(source, episodeIndex),
-    source.play_source || '',
+    source.play_group_id || source.play_source || '',
     url,
   ]);
 }

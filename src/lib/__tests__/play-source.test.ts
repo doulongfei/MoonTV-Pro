@@ -8,7 +8,7 @@ describe('play source parsing', () => {
     const url =
       'https://media.example/01/index.m3u8?token=a%2Fb%3D&expires=1800000000&key=$value';
     const result = parsePlaySources(`第01集$${url}`, 'hls-main');
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       episodes: [url],
       episode_titles: ['第01集'],
       play_source: 'hls-main',
@@ -35,7 +35,7 @@ describe('play source parsing', () => {
 
   it('accepts nullable upstream play fields without losing a valid URL', () => {
     const url = 'https://cdn.example/1.m3u8?token=keep%2Bthis';
-    expect(parsePlaySources(`第1集$${url}`, null)).toEqual({
+    expect(parsePlaySources(`第1集$${url}`, null)).toMatchObject({
       episodes: [url],
       episode_titles: ['第1集'],
     });

@@ -15,6 +15,7 @@ import {
   within,
 } from '@testing-library/react';
 
+import { parsePlaySources } from '@/lib/play-source';
 import {
   type SourceProbeObservation,
   sourceObservationKey,
@@ -569,5 +570,48 @@ describe('explicit current-episode source detection', () => {
     expect(mockProbe).not.toHaveBeenCalled();
     expect(onSourceRefreshed).not.toHaveBeenCalled();
     expect(onProbeChange).not.toHaveBeenCalled();
+  });
+});
+
+describe('same-site alternate group controls', () => {
+  it('shows separate groups, disables one missing the current episode, and only changes group after an explicit click', () => {
+    const source: SearchResult = {
+      ...current,
+      ...parsePlaySources(
+        '第1集$https://a.example/1.m3u8#第2集$https://a.example/2.m3u8$$$第2集$https://b.example/2.m3u8$$$第1集$https://c.example/1.m3u8',
+        '主线$$$备用$$$缺集'
+      ),
+    };
+    const onGroupChange = jest.fn();
+    global.fetch = jest.fn() as typeof fetch;
+    render(
+      <EpisodeSelector
+        totalEpisodes={2}
+        value={2}
+        currentVideo={source}
+        currentSource={source.source}
+        currentId={source.id}
+        availableSources={[source]}
+        activeTab='sources'
+        onGroupChange={onGroupChange}
+      />
+    );
+    expect(
+      (screen.getByRole('button', { name: '主线 · 当前' }) as HTMLButtonElement)
+        .disabled
+    ).toBe(true);
+    expect(
+      (
+        screen.getByRole('button', {
+          name: '缺集 · 缺少本集',
+        }) as HTMLButtonElement
+      ).disabled
+    ).toBe(true);
+    expect(global.fetch).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '备用' }));
+    expect(onGroupChange).toHaveBeenCalledWith(
+      source.play_groups?.find((group) => group.name === '备用')?.id
+    );
+    global.fetch = originalFetch;
   });
 });

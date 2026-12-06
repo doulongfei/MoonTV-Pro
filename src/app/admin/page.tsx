@@ -2,16 +2,14 @@
 
 'use client';
 
-import { ChevronDown, ChevronUp, Settings, Users, Video } from 'lucide-react';
+import { ChevronDown, ChevronUp, Settings, Users } from 'lucide-react';
 import { Suspense, useCallback, useEffect, useState } from 'react';
 import Swal from 'sweetalert2';
 
 import { AdminConfig, AdminConfigResult } from '@/lib/admin.types';
 import { getAuthInfoFromBrowserCookie } from '@/lib/auth';
 
-import { VideoSourceConfig } from '@/components/admin/VideoSourceConfig';
 import PageLayout from '@/components/PageLayout';
-
 
 // 统一弹窗方法（必须在首次使用前定义）
 const showError = (message: string) =>
@@ -33,16 +31,6 @@ interface SiteConfig {
   SearchDownstreamMaxPage: number;
   SiteInterfaceCacheTime: number;
   ImageProxy: string;
-}
-
-// 视频源数据类型
-interface DataSource {
-  name: string;
-  key: string;
-  api: string;
-  detail?: string;
-  disabled?: boolean;
-  from: 'config' | 'custom';
 }
 
 // 可折叠标签组件
@@ -133,6 +121,7 @@ const UserConfig = ({ config, role, refreshConfig }: UserConfigProps) => {
         body: JSON.stringify({
           action: 'setAllowRegister',
           allowRegister: value,
+          expectedRevision: config?.schemaRevision ?? 0,
         }),
       });
 
@@ -224,6 +213,7 @@ const UserConfig = ({ config, role, refreshConfig }: UserConfigProps) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           targetUsername,
+          expectedRevision: config?.schemaRevision ?? 0,
           ...(targetPassword ? { targetPassword } : {}),
           action,
         }),
@@ -585,9 +575,14 @@ const UserConfig = ({ config, role, refreshConfig }: UserConfigProps) => {
 
 // 视频源配置组件已移除，使用 import 引入
 
-
 // 新增站点配置组件
-const SiteConfigComponent = ({ config }: { config: AdminConfig | null }) => {
+const SiteConfigComponent = ({
+  config,
+  refreshConfig,
+}: {
+  config: AdminConfig | null;
+  refreshConfig: () => Promise<void>;
+}) => {
   const [siteSettings, setSiteSettings] = useState<SiteConfig>({
     SiteName: '',
     Announcement: '',
@@ -619,7 +614,10 @@ const SiteConfigComponent = ({ config }: { config: AdminConfig | null }) => {
       const resp = await fetch('/api/admin/site', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...siteSettings }),
+        body: JSON.stringify({
+          ...siteSettings,
+          expectedRevision: config?.schemaRevision ?? 0,
+        }),
       });
 
       if (!resp.ok) {
@@ -627,7 +625,8 @@ const SiteConfigComponent = ({ config }: { config: AdminConfig | null }) => {
         throw new Error(data.error || `保存失败: ${resp.status}`);
       }
 
-      showSuccess('保存成功, 请刷新页面');
+      await refreshConfig();
+      showSuccess('站点设置已保存');
     } catch (err) {
       showError(err instanceof Error ? err.message : '保存失败');
     } finally {
@@ -851,8 +850,8 @@ function AdminPageClient() {
   // 新增: 重置配置处理函数
   const handleResetConfig = async () => {
     const { isConfirmed } = await Swal.fire({
-      title: '确认重置配置',
-      text: '此操作将重置用户封禁和管理员设置、自定义视频源，站点配置将重置为默认值，是否继续？',
+      title: '重置站点设置',
+      text: '站点名称、公告和搜索设置将恢复默认值。用户权限、视频源目录和观看数据会保留，是否继续？',
       icon: 'warning',
       showCancelButton: true,
       confirmButtonText: '确认',
@@ -861,11 +860,17 @@ function AdminPageClient() {
     if (!isConfirmed) return;
 
     try {
-      const response = await fetch(`/api/admin/reset`);
+      const response = await fetch(`/api/admin/reset`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedRevision: config?.schemaRevision ?? 0 }),
+      });
       if (!response.ok) {
-        throw new Error(`重置失败: ${response.status}`);
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || `重置失败: ${response.status}`);
       }
-      showSuccess('重置成功，请刷新页面！');
+      await fetchConfig();
+      showSuccess('站点设置已恢复默认值');
     } catch (err) {
       showError(err instanceof Error ? err.message : '重置失败');
     }
@@ -912,7 +917,7 @@ function AdminPageClient() {
                 onClick={handleResetConfig}
                 className='px-3 py-1 bg-red-600 hover:bg-red-700 text-white text-xs rounded-md transition-colors'
               >
-                重置配置
+                重置站点设置
               </button>
             )}
           </div>
@@ -929,7 +934,7 @@ function AdminPageClient() {
             isExpanded={expandedTabs.siteConfig}
             onToggle={() => toggleTab('siteConfig')}
           >
-            <SiteConfigComponent config={config} />
+            <SiteConfigComponent config={config} refreshConfig={fetchConfig} />
           </CollapsibleTab>
 
           <div className='space-y-4'>

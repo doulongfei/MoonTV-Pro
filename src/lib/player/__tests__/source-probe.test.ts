@@ -7,6 +7,7 @@ import {
   jest,
 } from '@jest/globals';
 
+import { parsePlaySources } from '@/lib/play-source';
 import type { SearchResult } from '@/lib/types';
 
 jest.mock('@/lib/player/probe', () => ({
@@ -102,6 +103,57 @@ describe('fresh current-episode detection', () => {
     ).rejects.toMatchObject({
       code: 'network',
       message: expect.stringContaining('尚未检测视频'),
+    });
+    expect(mockProbe).not.toHaveBeenCalled();
+  });
+
+  it('refreshes the selected group independently from the response default and never substitutes a missing group', async () => {
+    const grouped = {
+      ...source,
+      ...parsePlaySources(
+        '第1集$https://a.example/old.m3u8$$$第1集$https://b.example/old.m3u8',
+        'A$$$B'
+      ),
+    };
+    const renewed = {
+      ...source,
+      ...parsePlaySources(
+        '第1集$https://b.example/new.m3u8#第2集$https://b.example/2.m3u8$$$第1集$https://a.example/new.m3u8',
+        'B$$$A'
+      ),
+    };
+    global.fetch = jest.fn(
+      async () => ({ ok: true, json: async () => renewed } as Response)
+    );
+    const checked = await probeFreshSourceEpisode({
+      source: grouped,
+      current: grouped,
+      currentIndex: 0,
+      signal: new AbortController().signal,
+    });
+    expect(checked.url).toBe('https://a.example/new.m3u8');
+    expect(checked.detail.play_group_id).toBe(grouped.play_group_id);
+    mockProbe.mockClear();
+    global.fetch = jest.fn(
+      async () =>
+        ({
+          ok: true,
+          json: async () => ({
+            ...source,
+            ...parsePlaySources('第1集$https://b.example/only.m3u8', 'B'),
+          }),
+        } as Response)
+    );
+    await expect(
+      probeFreshSourceEpisode({
+        source: grouped,
+        current: grouped,
+        currentIndex: 0,
+        signal: new AbortController().signal,
+      })
+    ).rejects.toMatchObject({
+      code: 'media',
+      message: expect.stringContaining('播放组已不可用'),
     });
     expect(mockProbe).not.toHaveBeenCalled();
   });

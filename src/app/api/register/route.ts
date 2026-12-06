@@ -1,8 +1,16 @@
 /* eslint-disable no-console,@typescript-eslint/no-explicit-any */
 import { NextRequest, NextResponse } from 'next/server';
 
-import { getConfig } from '@/lib/config';
-import { db } from '@/lib/db';
+import {
+  adminErrorResponse,
+  AdminRequestError,
+  requireSameOrigin,
+} from '@/lib/admin-auth';
+import {
+  ConfigConflictError,
+  getConfigFresh,
+  updateAdminConfig,
+} from '@/lib/config';
 import { isValidUsername, USERNAME_ERROR } from '@/lib/username';
 
 // export const runtime = 'edge';
@@ -67,18 +75,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const config = await getConfig();
-    // 校验是否开放注册
-    if (!config.UserConfig.AllowRegister) {
-      return NextResponse.json({ error: '当前未开放注册' }, { status: 400 });
-    }
+    requireSameOrigin(req);
+    if (!process.env.PASSWORD)
+      throw new AdminRequestError(503, '账户认证尚未配置');
 
     const { username, password } = await req.json();
 
     if (!isValidUsername(username)) {
       return NextResponse.json({ error: USERNAME_ERROR }, { status: 400 });
     }
-    if (!password || typeof password !== 'string') {
+    if (!password || typeof password !== 'string' || password.length > 4096) {
       return NextResponse.json({ error: '密码不能为空' }, { status: 400 });
     }
 
@@ -88,20 +94,31 @@ export async function POST(req: NextRequest) {
     }
 
     try {
-      // 检查用户是否已存在
-      const exist = await db.checkUserExist(username);
-      if (exist) {
-        return NextResponse.json({ error: '用户已存在' }, { status: 400 });
+      // A registration changes credentials and the user list atomically. Retry
+      // only a revision conflict, rechecking the registration policy each time.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const config = await getConfigFresh(req.signal);
+        if (!config.UserConfig.AllowRegister)
+          throw new AdminRequestError(403, '当前未开放注册');
+        if (config.UserConfig.Users.some((user) => user.username === username))
+          throw new AdminRequestError(409, '用户已存在');
+        try {
+          await updateAdminConfig(
+            (draft) => {
+              draft.UserConfig.Users.push({ username, role: 'user' });
+            },
+            {
+              expectedRevision: config.schemaRevision ?? 0,
+              signal: req.signal,
+              account: { action: 'create', username, password },
+            }
+          );
+          break;
+        } catch (error) {
+          if (!(error instanceof ConfigConflictError) || attempt === 2)
+            throw error;
+        }
       }
-
-      await db.registerUser(username, password);
-
-      // 添加到配置中并保存
-      config.UserConfig.Users.push({
-        username,
-        role: 'user',
-      });
-      await db.saveAdminConfig(config);
 
       // 注册成功，设置认证cookie
       const response = NextResponse.json({ ok: true });
@@ -119,11 +136,9 @@ export async function POST(req: NextRequest) {
 
       return response;
     } catch (err) {
-      console.error('数据库注册失败', err);
-      return NextResponse.json({ error: '数据库错误' }, { status: 500 });
+      return adminErrorResponse(err, '注册失败，请重试');
     }
   } catch (error) {
-    console.error('注册接口异常', error);
-    return NextResponse.json({ error: '服务器错误' }, { status: 500 });
+    return adminErrorResponse(error, '注册失败，请重试');
   }
 }

@@ -1,6 +1,6 @@
 /** @jest-environment node */
 /* eslint-env jest */
-import { getConfig } from '@/lib/config';
+import { getAvailableApiSites, getConfig } from '@/lib/config';
 import { searchPageFromApi } from '@/lib/downstream';
 import { SEARCH_DEADLINE_MS } from '@/lib/search-types';
 
@@ -22,8 +22,7 @@ jest.mock('next/server', () => {
 });
 jest.mock('@/lib/config', () => ({
   getConfig: jest.fn(),
-  availableApiSites: (config: { SourceConfig: unknown[] }) =>
-    config.SourceConfig,
+  getAvailableApiSites: jest.fn(),
 }));
 jest.mock('@/lib/downstream', () => ({ searchPageFromApi: jest.fn() }));
 
@@ -40,6 +39,10 @@ const request = () => new Request('https://tv.example/api/search/v2?q=test');
 describe('search route completion and total deadline', () => {
   beforeEach(() => {
     loadConfig.mockReset().mockResolvedValue(configuration);
+    jest
+      .mocked(getAvailableApiSites)
+      .mockReset()
+      .mockResolvedValue(configuration.SourceConfig);
     fetchPage.mockReset();
   });
   afterEach(() => jest.useRealTimers());

@@ -1,105 +1,74 @@
-/* eslint-disable @typescript-eslint/no-explicit-any,no-console */
-
 import { NextRequest, NextResponse } from 'next/server';
 
-import { getAuthInfoFromCookie } from '@/lib/auth';
-import { getConfig, invalidateConfigCache } from '@/lib/config';
-import { getStorage } from '@/lib/db';
-
-// export const runtime = 'edge';
+import {
+  adminErrorResponse,
+  AdminRequestError,
+  expectedAdminRevision,
+  requireAdmin,
+} from '@/lib/admin-auth';
+import { updateAdminConfig } from '@/lib/config';
 
 export async function POST(request: NextRequest) {
-  const storageType = process.env.NEXT_PUBLIC_STORAGE_TYPE || 'localstorage';
-  if (storageType === 'localstorage') {
-    return NextResponse.json(
-      {
-        error: '不支持本地存储进行管理员配置',
-      },
-      { status: 400 }
-    );
-  }
-
   try {
+    const context = await requireAdmin(request, { write: true });
     const body = await request.json();
-
-    const authInfo = getAuthInfoFromCookie(request);
-    if (!authInfo || !authInfo.username) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
-    const username = authInfo.username;
-
     const {
       SiteName,
       Announcement,
       SearchDownstreamMaxPage,
       SiteInterfaceCacheTime,
       ImageProxy,
-    } = body as {
-      SiteName: string;
-      Announcement: string;
-      SearchDownstreamMaxPage: number;
-      SiteInterfaceCacheTime: number;
-      ImageProxy: string;
-    };
-
-    // 参数校验
+      SearchConcurrencyLimit,
+    } = body;
     if (
       typeof SiteName !== 'string' ||
+      SiteName.trim().length === 0 ||
+      SiteName.length > 200 ||
       typeof Announcement !== 'string' ||
-      typeof SearchDownstreamMaxPage !== 'number' ||
-      typeof SiteInterfaceCacheTime !== 'number' ||
-      typeof ImageProxy !== 'string'
-    ) {
-      return NextResponse.json({ error: '参数格式错误' }, { status: 400 });
-    }
-
-    const adminConfig = await getConfig();
-    const storage = getStorage();
-
-    // 权限校验
-    if (username !== process.env.USERNAME) {
-      // 管理员
-      const user = adminConfig.UserConfig.Users.find(
-        (u) => u.username === username
-      );
-      if (!user || user.role !== 'admin') {
-        return NextResponse.json({ error: '权限不足' }, { status: 401 });
-      }
-    }
-
-    // 更新缓存中的站点设置
-    adminConfig.SiteConfig = {
-      SiteName,
-      Announcement,
-      SearchDownstreamMaxPage,
-      SiteInterfaceCacheTime,
-      ImageProxy,
-    };
-
-    // 写入数据库
-    if (storage && typeof (storage as any).setAdminConfig === 'function') {
-      await (storage as any).setAdminConfig(adminConfig);
-    }
-
-    // 清除内存缓存
-    invalidateConfigCache();
-
-    return NextResponse.json(
-      { ok: true },
+      Announcement.length > 20_000 ||
+      !Number.isSafeInteger(SearchDownstreamMaxPage) ||
+      SearchDownstreamMaxPage < 1 ||
+      SearchDownstreamMaxPage > 100 ||
+      !Number.isSafeInteger(SiteInterfaceCacheTime) ||
+      SiteInterfaceCacheTime < 0 ||
+      SiteInterfaceCacheTime > 604_800 ||
+      typeof ImageProxy !== 'string' ||
+      ImageProxy.length > 4096 ||
+      (SearchConcurrencyLimit !== undefined &&
+        (!Number.isSafeInteger(SearchConcurrencyLimit) ||
+          SearchConcurrencyLimit < 1 ||
+          SearchConcurrencyLimit > 32))
+    )
+      throw new AdminRequestError(400, '参数格式错误');
+    const config = await updateAdminConfig(
+      (draft) => {
+        draft.SiteConfig = {
+          ...draft.SiteConfig,
+          SiteName: SiteName.trim(),
+          Announcement,
+          SearchDownstreamMaxPage,
+          SiteInterfaceCacheTime,
+          ImageProxy,
+          ...(SearchConcurrencyLimit !== undefined
+            ? { SearchConcurrencyLimit }
+            : {}),
+        };
+      },
       {
-        headers: {
-          'Cache-Control': 'no-store', // 不缓存结果
-        },
+        expectedRevision: expectedAdminRevision(
+          body.expectedRevision,
+          context.config
+        ),
+        signal: request.signal,
+      }
+    );
+    return NextResponse.json(
+      { ok: true, schemaRevision: config.schemaRevision },
+      {
+        headers: { 'Cache-Control': 'no-store' },
       }
     );
   } catch (error) {
-    console.error('更新站点配置失败:', error);
-    return NextResponse.json(
-      {
-        error: '更新站点配置失败',
-        details: (error as Error).message,
-      },
-      { status: 500 }
-    );
+    return adminErrorResponse(error, '更新站点配置失败');
   }
 }

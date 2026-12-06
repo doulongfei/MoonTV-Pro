@@ -3,10 +3,12 @@
 import { AdminConfig } from './admin.types';
 import { RedisStorage } from './redis.db';
 import {
+  DocumentWriteResult,
   Favorite,
   IStorage,
   PlayRecord,
   PlayRecordWriteCondition,
+  StoredDocument,
 } from './types';
 
 // 创建存储实例
@@ -36,6 +38,18 @@ export class DbManager {
 
   constructor() {
     this.storage = getStorage();
+  }
+
+  readDocument<T>(name: string): Promise<StoredDocument<T> | null> {
+    return this.storage.readDocument<T>(name);
+  }
+
+  compareAndSetDocument<T>(
+    name: string,
+    expectedRevision: number | null,
+    next: T
+  ): Promise<DocumentWriteResult<T>> {
+    return this.storage.compareAndSetDocument(name, expectedRevision, next);
   }
 
   // 播放记录相关方法
@@ -106,6 +120,21 @@ export class DbManager {
   ): Promise<void> {
     const key = generateStorageKey(source, id);
     await this.storage.setFavorite(userName, key, favorite);
+  }
+
+  async refreshFavoriteIfUnchanged(
+    userName: string,
+    source: string,
+    id: string,
+    expected: Favorite,
+    next: Favorite
+  ): Promise<boolean> {
+    return this.storage.compareAndSetFavorite(
+      userName,
+      generateStorageKey(source, id),
+      expected,
+      next
+    );
   }
 
   async getAllFavorites(

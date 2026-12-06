@@ -1,5 +1,7 @@
 import type { PlayRecord, SearchResult } from '@/lib/types';
 
+import { selectPlayGroup } from './play-groups';
+
 const SUCCESS_STORAGE_KEY = 'moontv:successful-sources:v1';
 export const SOURCE_SUCCESS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_SUCCESS_RECORDS = 100;
@@ -23,6 +25,7 @@ export interface SuccessfulSource {
   title: string;
   year?: string;
   episodeNumber: number;
+  playGroupId?: string;
 }
 
 interface SuccessRecord extends SuccessfulSource {
@@ -228,7 +231,10 @@ export function resolveResumeEpisode(
     confirmed: false,
     reason: 'unavailable',
   };
+  if (record.play_group_id && record.play_group_id !== target.play_group_id)
+    return { ...unavailable, reason: 'version' };
   if (
+    !record.play_group_id &&
     record.play_source &&
     target.play_source &&
     record.play_source !== target.play_source
@@ -283,6 +289,8 @@ function readSuccessRecords(now: number): SuccessRecord[] {
         typeof record.id === 'string' &&
         typeof record.title === 'string' &&
         (record.year === undefined || typeof record.year === 'string') &&
+        (record.playGroupId === undefined ||
+          typeof record.playGroupId === 'string') &&
         typeof record.episodeNumber === 'number' &&
         Number.isInteger(record.episodeNumber) &&
         record.episodeNumber > 0 &&
@@ -328,6 +336,7 @@ export function recordSuccessfulSource(
     title: source.title,
     year: source.year,
     episodeNumber: source.episodeNumber,
+    ...(source.playGroupId ? { playGroupId: source.playGroupId } : {}),
     checkedAt: now,
   });
   try {
@@ -363,8 +372,11 @@ export function selectInitialSource(
   context: SourceSelectionContext,
   now = Date.now()
 ): SearchResult | undefined {
-  const eligible = sources.filter((source) =>
-    getEpisodeUrl(source, context.episodeNumber)
+  const eligible = sources.filter(
+    (source) =>
+      source.source_state !== 'paused' &&
+      source.source_state !== 'archived' &&
+      getEpisodeUrl(source, context.episodeNumber)
   );
   const preferred = eligible.find(
     (source) =>
@@ -385,7 +397,10 @@ export function selectInitialSource(
     const successful = eligible.find(
       (source) => source.source === record.source && source.id === record.id
     );
-    if (successful) return successful;
+    if (successful) {
+      const group = selectPlayGroup(successful, record.playGroupId);
+      if (group && getEpisodeUrl(group, context.episodeNumber)) return group;
+    }
   }
   return eligible[0];
 }

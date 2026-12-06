@@ -17,6 +17,18 @@ jest.mock('../config', () => ({
   },
   getConfig: async () => ({ SiteConfig: { SearchDownstreamMaxPage: 3 } }),
 }));
+jest.mock('../sources/safe-fetch', () => ({
+  safeFetchText: async (
+    url: string,
+    options: { headers: Record<string, string>; signal: AbortSignal }
+  ) => {
+    const { fetchTextWithTimeout } = jest.requireActual('../request-control');
+    return {
+      text: await fetchTextWithTimeout(url, options.headers, options.signal),
+      status: 200,
+    };
+  },
+}));
 jest.mock('../utils', () => ({ cleanHtmlTags: (text: string) => text }));
 
 const originalFetch = global.fetch;
@@ -147,6 +159,41 @@ describe('downstream metadata boundary', () => {
     await expect(
       getDetailFromApi(site, '123', { cacheScope: 'detail-ambiguous-ids' })
     ).rejects.toThrow('获取到的详情内容无效');
+  });
+
+  it('does not treat a filtered malformed response as an unambiguous unidentified detail', async () => {
+    global.fetch = jest.fn(async () =>
+      jsonResponse({ list: [null, { ...item, vod_id: undefined }] })
+    );
+    await expect(
+      getDetailFromApi(site, '123', {
+        cacheScope: 'detail-filtered-ambiguous-id',
+      })
+    ).rejects.toThrow('获取到的详情内容无效');
+  });
+
+  it('handles invalid optional metadata fields without crashing otherwise valid results', async () => {
+    global.fetch = jest.fn(async () =>
+      jsonResponse({
+        list: [
+          {
+            ...item,
+            vod_year: { toString: {} },
+            vod_pic: {},
+            vod_content: [],
+          },
+        ],
+      })
+    );
+    const page = await searchPageFromApi(site, 'malformed-optional-fields', 1, {
+      cacheScope: 'malformed-optional-fields',
+    });
+    expect(page.results[0]).toMatchObject({
+      year: 'unknown',
+      poster: '',
+      desc: '',
+    });
+    expect(page.results[0].episodes).toHaveLength(2);
   });
 
   it('does not offer search entries without a usable source ID', async () => {

@@ -1,8 +1,11 @@
+import type { PlayGroup } from './types';
+
 export interface ParsedPlaySource {
   episodes: string[];
-  /** Labels supplied by the source, aligned with episodes; an empty label is unknown. */
   episode_titles: string[];
   play_source?: string;
+  play_group_id?: string;
+  play_groups?: PlayGroup[];
 }
 
 function decodeUrlEntities(value: string): string {
@@ -16,7 +19,7 @@ function httpUrl(value: string): string | null {
   const candidate = decodeUrlEntities(value.trim());
   try {
     const url = new URL(candidate);
-    // Keep the original spelling: serializing a URL can change signed query strings.
+    // Preserve signed media URLs exactly; metadata query normalization is separate.
     return /^https?:$/.test(url.protocol) ? candidate : null;
   } catch {
     return null;
@@ -27,47 +30,105 @@ function isHlsUrl(value: string): boolean {
   return /\.m3u8$/i.test(new URL(value).pathname);
 }
 
-/** Parse MacCMS groups/episodes without truncating signed URLs at .m3u8. */
+function fingerprint(value: string): string {
+  let first = 2166136261;
+  let second = 2246822507;
+  for (let index = 0; index < value.length; index++) {
+    first = Math.imul(first ^ value.charCodeAt(index), 16777619);
+    second = Math.imul(second ^ value.charCodeAt(index), 3266489909);
+  }
+  return `${(first >>> 0).toString(36)}-${(second >>> 0).toString(36)}`;
+}
+
+const groupName = (name: string) => name.normalize('NFKC').trim().toLowerCase();
+
+/** Keep every group, with the former HLS-first default projection for old callers. */
 export function parsePlaySources(
   playUrls: string | null = '',
   playFrom: string | null = ''
 ): ParsedPlaySource {
-  const names = (playFrom ?? '').split('$$$');
-  const groups = (playUrls ?? '').split('$$$').map((group, index) => {
-    const seen = new Set<string>();
-    const entries: { url: string; title: string }[] = [];
-
-    for (const item of group.split('#')) {
-      const entry = item.trim();
-      const separator = /^https?:\/\//i.test(entry) ? -1 : entry.indexOf('$');
-      const title = separator < 0 ? '' : entry.slice(0, separator).trim();
-      const url = httpUrl(separator < 0 ? entry : entry.slice(separator + 1));
-      if (!url || seen.has(url)) continue;
-      seen.add(url);
-      entries.push({ url, title });
-    }
-
-    return { entries, hls: entries.filter(({ url }) => isHlsUrl(url)), index };
-  });
-
-  // Search and detail choose the same group. Never mix episodes from different groups.
-  const hasHls = groups.some((group) => group.hls.length > 0);
-  const selected = groups.reduce((best, group) => {
-    const length = hasHls ? group.hls.length : group.entries.length;
-    const bestLength = hasHls ? best.hls.length : best.entries.length;
-    return length > bestLength ? group : best;
-  }, groups[0]);
-  const entries = hasHls ? selected.hls : selected.entries;
-  const sourceName = names[selected.index]?.trim();
-
+  const names = (typeof playFrom === 'string' ? playFrom : '').split('$$$');
+  const rawGroups = (typeof playUrls === 'string' ? playUrls : '')
+    .split('$$$')
+    .map((group, index) => {
+      const seen = new Set<string>();
+      const entries: { url: string; title: string }[] = [];
+      for (const item of group.split('#')) {
+        const entry = item.trim();
+        const separator = /^https?:\/\//i.test(entry) ? -1 : entry.indexOf('$');
+        const title = separator < 0 ? '' : entry.slice(0, separator).trim();
+        const url = httpUrl(separator < 0 ? entry : entry.slice(separator + 1));
+        if (!url || seen.has(url)) continue;
+        seen.add(url);
+        entries.push({ url, title });
+      }
+      const hls = entries.filter(({ url }) => isHlsUrl(url));
+      return {
+        entries: hls.length ? hls : entries,
+        hls,
+        name: names[index]?.trim() || '',
+      };
+    })
+    .filter((group) => group.entries.length > 0);
+  if (!rawGroups.length) return { episodes: [], episode_titles: [] };
+  const counts = new Map<string, number>();
+  rawGroups.forEach(({ name }) =>
+    counts.set(groupName(name), (counts.get(groupName(name)) || 0) + 1)
+  );
+  const seenIds = new Set<string>();
+  const groups: PlayGroup[] = rawGroups
+    .map<PlayGroup>(({ entries, name, hls }) => {
+      const named = Boolean(name && counts.get(groupName(name)) === 1);
+      const single = !name && rawGroups.length === 1;
+      // Repeated/unnamed groups have no reliable upstream identity. Hash the exact
+      // content rather than invent an ordinal that could resume another version.
+      const id = named
+        ? `name:${encodeURIComponent(groupName(name))}`
+        : single
+        ? 'single:default'
+        : `content:${fingerprint(
+            JSON.stringify([
+              groupName(name),
+              entries.map(({ url, title }) => [title, url]).sort(),
+            ])
+          )}`;
+      return {
+        id,
+        name: name || '默认线路',
+        identity: named ? 'named' : single ? 'single' : 'fingerprint',
+        format: hls.length
+          ? 'hls'
+          : entries.every(({ url }) =>
+              /\.(mp4|m4v|webm|og[gv]|mov)(?:$|[?#])/i.test(url)
+            )
+          ? 'file'
+          : 'unknown',
+        episodes: entries.map(({ url }) => url),
+        episode_titles: entries.map(({ title }) => title),
+      };
+    })
+    .filter((group) => {
+      if (seenIds.has(group.id)) return false;
+      seenIds.add(group.id);
+      return true;
+    });
+  const hasHls = groups.some((group) => group.format === 'hls');
+  const eligible = hasHls
+    ? groups.filter((group) => group.format === 'hls')
+    : groups;
+  const selected = eligible.reduce((best, group) =>
+    group.episodes.length > best.episodes.length ? group : best
+  );
   return {
-    episodes: entries.map(({ url }) => url),
-    episode_titles: entries.map(({ title }) => title),
-    ...(sourceName ? { play_source: sourceName } : {}),
+    episodes: selected.episodes,
+    episode_titles: selected.episode_titles,
+    ...(selected.identity !== 'single' ? { play_source: selected.name } : {}),
+    play_group_id: selected.id,
+    play_groups: groups,
   };
 }
 
-/** Fallback for sources exposing only an HTML detail page. Labels remain unknown. */
+/** Legacy HTML extraction remains a single explicitly unidentified group. */
 export function parseHlsUrlsFromText(text: string): ParsedPlaySource {
   const normalized = text.replace(/\\\//g, '/');
   const candidates = normalized.match(/https?:\/\/[^\s"'<>\\#]+/g) || [];
@@ -78,5 +139,19 @@ export function parseHlsUrlsFromText(text: string): ParsedPlaySource {
         .filter((url): url is string => !!url && isHlsUrl(url))
     )
   );
-  return { episodes, episode_titles: episodes.map(() => '') };
+  if (!episodes.length) return { episodes: [], episode_titles: [] };
+  const group: PlayGroup = {
+    id: 'single:html',
+    name: '默认线路',
+    identity: 'single',
+    format: 'hls',
+    episodes,
+    episode_titles: episodes.map(() => ''),
+  };
+  return {
+    episodes,
+    episode_titles: group.episode_titles,
+    play_group_id: group.id,
+    play_groups: [group],
+  };
 }

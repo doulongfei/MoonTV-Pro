@@ -9,6 +9,7 @@ import React, {
   useState,
 } from 'react';
 
+import { selectPlayGroup } from '@/lib/player/play-groups';
 import { SourceProbeError } from '@/lib/player/probe';
 import {
   createSourceProbeObservation,
@@ -52,6 +53,7 @@ interface EpisodeSelectorProps {
   /** 保持既有接口：点击后的集索引从 0 开始。 */
   onChange?: (episodeIndex: number) => void;
   onSourceChange?: (source: string, id: string, title: string) => void;
+  onGroupChange?: (groupId: string) => void;
   currentSource?: string;
   currentId?: string;
   currentState?: 'committed' | 'attempting' | 'pending' | 'failed';
@@ -90,6 +92,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
   value = 1,
   onChange,
   onSourceChange,
+  onGroupChange,
   currentSource,
   currentId,
   currentState = 'committed',
@@ -487,6 +490,59 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
 
       {activeTab === 'sources' && (
         <div className='flex flex-col min-h-0 h-full mt-2'>
+          {current &&
+            ((current.play_groups?.length || 0) > 1 ||
+              Boolean(
+                current.play_groups?.length &&
+                  !current.play_groups.some(
+                    (group) => group.id === current.play_group_id
+                  )
+              )) &&
+            onGroupChange && (
+              <div className='mb-3 flex-shrink-0 rounded-lg border border-gray-300 p-2 dark:border-gray-700'>
+                <p className='mb-2 text-xs font-medium text-gray-700 dark:text-gray-200'>
+                  同站备用线路
+                </p>
+                <div className='flex flex-wrap gap-2'>
+                  {current.play_groups?.map((group) => {
+                    const projected = selectPlayGroup(current, group.id);
+                    const match =
+                      projected &&
+                      resolveEpisodeMatch(
+                        current,
+                        projected,
+                        value - 1,
+                        requestedEpisodeTitle
+                      );
+                    const selected = current.play_group_id === group.id;
+                    const available =
+                      match?.index !== null && match?.index !== undefined;
+                    return (
+                      <button
+                        key={group.id}
+                        type='button'
+                        aria-pressed={selected}
+                        disabled={
+                          selected ||
+                          !available ||
+                          current.source_state === 'archived'
+                        }
+                        title={
+                          !available
+                            ? '该线路无法确认当前集'
+                            : `${group.episodes.length} 集`
+                        }
+                        onClick={() => onGroupChange(group.id)}
+                        className='min-h-[40px] rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-800 focus-visible:ring-2 focus-visible:ring-green-500 disabled:opacity-50 dark:border-gray-600 dark:text-gray-100'
+                      >
+                        {group.name}
+                        {selected ? ' · 当前' : !available ? ' · 缺少本集' : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           <p className='flex-shrink-0 mb-2 text-xs text-gray-500 dark:text-gray-400'>
             可直接切换；手动检测会刷新本集地址并临时占用带宽。
           </p>

@@ -25,6 +25,12 @@ import {
 } from '@/lib/player/artplayer-presentation';
 import { connectMediaSession } from '@/lib/player/media-session';
 import {
+  samePlaybackGroup,
+  selectPlayGroup,
+  selectRecordedPlayGroup,
+  unavailablePlayGroup,
+} from '@/lib/player/play-groups';
+import {
   emptyPlaybackPageTimings,
   playbackEntryKey,
   PlaybackHistoryConflict,
@@ -97,6 +103,13 @@ type Target = {
 
 const normalize = (value: string) => value.replace(/\s+/g, '').toLowerCase();
 
+class PlaybackSourceError extends Error {
+  constructor(public readonly code: string, message: string) {
+    super(message);
+  }
+}
+const archivedMessage = '这条线路已归档。当前进度已保留，请选择其他线路。';
+
 async function fetchDetail(
   source: string,
   id: string,
@@ -115,14 +128,27 @@ async function fetchDetail(
       signal: controller.signal,
       cache: 'no-store',
     });
-    if (!response.ok)
-      throw new Error(
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new PlaybackSourceError(
+        typeof error.code === 'string' ? error.code : 'DETAIL_UNAVAILABLE',
         response.status === 401
           ? '登录已失效，请重新登录'
+          : error.code === 'SOURCE_ARCHIVED'
+          ? archivedMessage
+          : error.code === 'SOURCE_MISSING'
+          ? '这条线路已不再提供详情。观看记录仍保留，请选择其他线路。'
           : '当前线路详情暂时不可用'
       );
+    }
     const detail = (await response.json()) as SearchResult;
-    if (!detail?.episodes?.length) throw new Error('当前线路没有可播放的集数');
+    if (
+      detail?.source !== source ||
+      String(detail.id) !== id ||
+      !Array.isArray(detail.episodes) ||
+      !detail.episodes.length
+    )
+      throw new Error('当前线路没有可确认的播放详情');
     return detail;
   } finally {
     clearTimeout(timeout);
@@ -146,6 +172,11 @@ export default function PlaybackPageClient() {
   const targetRef = useRef<Target | null>(null);
   const pendingInitialRef = useRef<Target | null>(null);
   const [pendingInitial, setPendingInitial] = useState<Target | null>(null);
+  const allowedSourcesRef = useRef(new Set<string>());
+  const [sourceConsent, setSourceConsent] = useState<Omit<
+    Target,
+    'generation'
+  > | null>(null);
   const committedRef = useRef<Target | null>(null);
   const generationRef = useRef(0);
   const previousRef = useRef<Target | null>(null);
@@ -313,6 +344,7 @@ export default function PlaybackPageClient() {
           ? (1 as const)
           : undefined,
         play_source: data.play_source,
+        play_group_id: data.play_group_id,
         revision: checkpoint.recordRevision,
         douban_id: data.douban_id,
         hidden_from_continue: false,
@@ -392,6 +424,32 @@ export default function PlaybackPageClient() {
   const activate = useCallback(
     (next: Omit<Target, 'generation'>) => {
       abortPreparation();
+      const identity = sourceKey(next.detail.source, next.detail.id);
+      if (next.detail.source_state === 'archived') {
+        const pending = { ...next, generation: 0 };
+        pendingInitialRef.current = pending;
+        setPendingInitial(pending);
+        setHistoryState({ status: 'loaded' });
+        setInitialError(archivedMessage);
+        setResolving(false);
+        return;
+      }
+      if (
+        next.detail.source_state === 'paused' &&
+        !allowedSourcesRef.current.has(identity)
+      ) {
+        setSourceConsent(next);
+        if (!targetRef.current) {
+          const pending = { ...next, generation: 0 };
+          pendingInitialRef.current = pending;
+          setPendingInitial(pending);
+        }
+        setPreparingTarget(false);
+        setResolving(false);
+        return;
+      }
+      allowedSourcesRef.current.add(identity);
+      setSourceConsent(null);
       revisionLookupRef.current?.abort();
       revisionLookupRef.current = null;
       setPreparingTarget(false);
@@ -462,6 +520,7 @@ export default function PlaybackPageClient() {
       rememberPrevious: boolean
     ) => {
       const requestedAt = performance.now();
+      setSourceConsent(null);
       setEndState(null);
       const version = abortPreparation();
       const controller = new AbortController();
@@ -501,7 +560,7 @@ export default function PlaybackPageClient() {
       }));
       try {
         // Refresh at the moment of use: signed URLs in a long-lived page can expire.
-        const fresh = await fetchDetail(
+        const received = await fetchDetail(
           candidate.detail.source,
           candidate.detail.id,
           controller.signal,
@@ -513,6 +572,15 @@ export default function PlaybackPageClient() {
           ...previous,
           detailMs: performance.now() - requestedAt,
         }));
+        const fresh = selectPlayGroup(
+          received,
+          candidate.detail.play_group_id,
+          candidate.detail.play_source
+        );
+        if (!fresh)
+          throw new Error(
+            '所选播放组已不可用。当前集数和进度已保留，请选择同站备用线路或其他来源。'
+          );
         const match = resolveEpisodeMatch(
           candidate.detail,
           fresh,
@@ -554,6 +622,13 @@ export default function PlaybackPageClient() {
         ) {
           const message =
             error instanceof Error ? error.message : '重新获取播放地址失败';
+          if (
+            error instanceof PlaybackSourceError &&
+            error.code === 'SOURCE_ARCHIVED'
+          ) {
+            const saved = checkpoint();
+            if (saved) void persist(saved);
+          }
           setNotice(message, 'source');
           if (!targetRef.current) setInitialError(message);
         }
@@ -585,6 +660,7 @@ export default function PlaybackPageClient() {
     setHistoryConflict(null);
     setTarget(null);
     setPendingInitial(null);
+    setSourceConsent(null);
     setCanReturn(false);
     setPreparingTarget(false);
     setSourceDialogOpen(false);
@@ -597,6 +673,7 @@ export default function PlaybackPageClient() {
     setHistoryState({ status: 'idle' });
     const nextEntryKey = playbackEntryKey(initial);
     if (activeEntryKey.current !== nextEntryKey) {
+      allowedSourcesRef.current.clear();
       entryStartedAt.current = performance.now();
       activeEntryKey.current = nextEntryKey;
     }
@@ -606,6 +683,7 @@ export default function PlaybackPageClient() {
     let selected = false;
     let historyTimer: ReturnType<typeof setTimeout> | undefined;
     let collected: SearchResult[] = [];
+    let resolvedTitle = '';
     const historyReads = new Map<
       string,
       {
@@ -646,6 +724,17 @@ export default function PlaybackPageClient() {
     ) => {
       if (selected || !isCurrentEntry() || !data.episodes?.length) return;
       selected = true;
+      if (initial.group) {
+        const selectedGroup = selectPlayGroup(data, initial.group);
+        data =
+          selectedGroup ||
+          unavailablePlayGroup(
+            data,
+            initial.group,
+            undefined,
+            Math.max(0, initial.episode - 1)
+          );
+      }
       const savedPreferences = getPlaybackPreferences();
       let candidate: Target = {
         detail: data,
@@ -702,7 +791,11 @@ export default function PlaybackPageClient() {
           const choice = (record: PlayRecord | null) => {
             if (!record)
               return { target: null, summary: '暂无记录', warning: undefined };
-            const match = resolveResumeEpisode(record, data);
+            const recordedDetail = selectRecordedPlayGroup(data, record);
+            const match = recordedDetail
+              ? resolveResumeEpisode(record, recordedDetail)
+              : { index: null, confirmed: false };
+
             const seconds = Math.max(0, Math.floor(record.play_time || 0));
             const position = `${Math.floor(seconds / 60)}:${String(
               seconds % 60
@@ -713,8 +806,10 @@ export default function PlaybackPageClient() {
                   ? null
                   : {
                       ...candidate,
+                      detail: recordedDetail || data,
                       episode: match.index,
-                      episodeTitle: data.episode_titles?.[match.index],
+                      episodeTitle:
+                        recordedDetail?.episode_titles?.[match.index],
                       time: seconds,
                       recordRevision: confirmedRevision,
                       completed: record.completed,
@@ -761,9 +856,24 @@ export default function PlaybackPageClient() {
         candidate.recordRevision =
           result.status === 'empty' ? 0 : result.record.revision || 0;
         if (result.status === 'found') {
-          const match = resolveResumeEpisode(result.record, data);
+          const recordedDetail = initial.group
+            ? selectPlayGroup(data, initial.group)
+            : selectRecordedPlayGroup(data, result.record);
+          const match = recordedDetail
+            ? resolveResumeEpisode(result.record, recordedDetail)
+            : { index: null, confirmed: false };
+          data =
+            recordedDetail ||
+            unavailablePlayGroup(
+              data,
+              result.record.play_group_id || initial.group,
+              result.record.play_source,
+              Math.max(0, result.record.index - 1),
+              result.record.episode_title
+            );
           candidate = {
             ...candidate,
+            detail: data,
             episode: match.index ?? Math.max(0, result.record.index - 1),
             episodeTitle:
               match.index !== null
@@ -780,9 +890,12 @@ export default function PlaybackPageClient() {
           setPendingInitial(candidate);
           if (match.index === null) {
             setInitialError(
-              `当前线路无法确认记录中的${
-                result.record.episode_title || `第 ${result.record.index} 集`
-              }，请选择其他集数或线路。进度尚未更改。`
+              !recordedDetail
+                ? '记录中的播放组已不可用。集数和进度尚未更改，请选择同站备用线路或其他来源。'
+                : `当前线路无法确认记录中的${
+                    result.record.episode_title ||
+                    `第 ${result.record.index} 集`
+                  }，请选择其他集数或线路。进度尚未更改。`
             );
             return;
           }
@@ -806,9 +919,11 @@ export default function PlaybackPageClient() {
       }
       if (!data.episodes[candidate.episode]) {
         setInitialError(
-          `当前线路没有记录中的第 ${
-            candidate.episode + 1
-          } 集，请选择其他集数或线路。进度尚未更改。`
+          initial.group && !data.episodes.some(Boolean)
+            ? '链接中的播放组已不可用，请选择同站备用线路或其他来源。'
+            : `当前线路没有记录中的第 ${
+                candidate.episode + 1
+              } 集，请选择其他集数或线路。进度尚未更改。`
         );
         setResolving(false);
         return;
@@ -817,9 +932,134 @@ export default function PlaybackPageClient() {
       activate(candidate);
     };
 
+    const retainUnavailableEntry = async (message: string) => {
+      selected = true;
+      const makeTarget = (record: PlayRecord | null): Target => {
+        const episodeIndex = initial.episode
+          ? initial.episode - 1
+          : Math.max(0, (record?.index || 1) - 1);
+        const count = Math.max(
+          1,
+          Math.min(
+            Math.max(episodeIndex + 1, record?.total_episodes || 1),
+            10000
+          )
+        );
+        const labels = Array<string>(count).fill('');
+        if (!initial.episode && record?.episode_title && episodeIndex < count)
+          labels[episodeIndex] = record.episode_title;
+        const preferences = getPlaybackPreferences();
+        return {
+          detail: {
+            source: initial.source,
+            id: initial.id,
+            source_name: record?.source_name || '原线路',
+            source_state: 'archived',
+            title: initial.title || record?.title || '',
+            year: initial.year || record?.year || '',
+            poster: record?.cover || '',
+            episodes: Array<string>(count).fill(''),
+            episode_titles: labels,
+            play_source: record?.play_source,
+            play_group_id: record?.play_group_id,
+          },
+          episode: episodeIndex,
+          episodeTitle: initial.episode ? undefined : record?.episode_title,
+          time: initial.episode ? 0 : Math.max(0, record?.play_time || 0),
+          duration: record?.total_time,
+          paused: false,
+          rate: preferences.rate,
+          volume: preferences.volume,
+          muted: preferences.muted,
+          generation: 0,
+          reason: 'initial',
+          searchQuery: initial.query || record?.search_title,
+        };
+      };
+      const initialTarget = makeTarget(null);
+      pendingInitialRef.current = initialTarget;
+      setPendingInitial(initialTarget);
+      setInitialError(message);
+      setResolving(false);
+      setHistoryState({
+        status: 'pending',
+        message: '线路已停止提供详情，正在读取原来的集数和进度…',
+      });
+      const lookup = historyFor(initial.source, initial.id);
+      const result = await lookup.promise;
+      if (!isCurrentEntry()) return;
+      setTimings((previous) => ({
+        ...previous,
+        historyMs: performance.now() - lookup.startedAt,
+      }));
+      if (result.status === 'error') {
+        setHistoryState({
+          status: 'error',
+          message: `${message} 观看记录暂时读取失败，原记录尚未更改。`,
+        });
+        return;
+      }
+      if (!initial.query && !initial.title) {
+        const saved =
+          result.status === 'found'
+            ? result.record
+            : result.status === 'conflict'
+            ? result.record || result.localRecord
+            : null;
+        if (saved?.title) {
+          resolvedTitle = saved.title;
+          void discover(saved.search_title || saved.title);
+        }
+      }
+      if (result.status === 'conflict') {
+        const describe = (record: PlayRecord | null) =>
+          record
+            ? {
+                summary: `${
+                  record.episode_title || `第 ${record.index} 集`
+                } · ${formatPlaybackTime(record.play_time)}`,
+                warning: '确认此位置后，可选择其他线路继续。',
+              }
+            : { summary: '暂无记录' };
+        conflictChoicesRef.current = {
+          server: result.record ? makeTarget(result.record) : null,
+          local: makeTarget(result.localRecord),
+        };
+        setHistoryConflict({
+          server: describe(result.record),
+          local: describe(result.localRecord),
+        });
+        setHistoryState({
+          status: 'conflict',
+          message:
+            '原线路已归档，服务器与本机进度存在差异。请确认要保留的位置，再选择其他线路。',
+        });
+        return;
+      }
+      const preserved = makeTarget(
+        result.status === 'found' ? result.record : null
+      );
+      pendingInitialRef.current = preserved;
+      setPendingInitial(preserved);
+      setHistoryState({ status: 'loaded' });
+      setInitialError(
+        `${message}${
+          result.status === 'found'
+            ? ` 已保留${getEpisodeLabel(
+                preserved.detail,
+                preserved.episode
+              )} · ${formatPlaybackTime(preserved.time)}。`
+            : ''
+        }`
+      );
+    };
+
     const matchesEntry = (item: SearchResult) => {
       const wantedTitle =
-        initial.title || targetRef.current?.detail.title || initial.query;
+        initial.title ||
+        resolvedTitle ||
+        targetRef.current?.detail.title ||
+        initial.query;
       return Boolean(
         item.episodes?.length &&
           (!wantedTitle || normalize(item.title) === normalize(wantedTitle)) &&
@@ -895,21 +1135,40 @@ export default function PlaybackPageClient() {
             if (!active) return;
             if (
               !explicit &&
-              (!matchesEntry(data) ||
+              (data.source_state === 'paused' ||
+                data.source_state === 'archived' ||
+                !matchesEntry(data) ||
                 (initial.episode && !data.episodes[initial.episode - 1]))
             )
               continue;
+            resolvedTitle = data.title;
             setSources((previous) => mergeSearchResults(previous, [data]));
-            void choose(data, performance.now() - startedAt);
+            const rememberedGroup =
+              !explicit &&
+              'playGroupId' in candidate &&
+              typeof candidate.playGroupId === 'string'
+                ? selectPlayGroup(data, candidate.playGroupId)
+                : data;
+            if (!rememberedGroup) continue;
+            void choose(rememberedGroup, performance.now() - startedAt);
             break;
           } catch (error) {
             if (controller.signal.aborted) return;
+            if (
+              explicit &&
+              error instanceof PlaybackSourceError &&
+              ['SOURCE_ARCHIVED', 'SOURCE_MISSING'].includes(error.code)
+            ) {
+              void retainUnavailableEntry(error.message);
+              break;
+            }
             if (!initial.title && !initial.query) throw error;
           }
         }
         await discover(
           initial.query ||
             initial.title ||
+            resolvedTitle ||
             targetRef.current?.detail.title ||
             ''
         );
@@ -1106,6 +1365,46 @@ export default function PlaybackPageClient() {
     [prepare, checkpoint, sources, initial.episode, initial.query, setNotice]
   );
 
+  const changeGroup = useCallback(
+    (groupId: string) => {
+      const current = targetRef.current || pendingInitialRef.current;
+      if (!current || current.detail.play_group_id === groupId) return;
+      const selected = selectPlayGroup(current.detail, groupId);
+      if (!selected) return;
+      const match = resolveEpisodeMatch(
+        current.detail,
+        selected,
+        current.episode,
+        current.episodeTitle
+      );
+      if (match.index === null) {
+        setNotice('这条同站线路没有可确认的当前集，请选择其他线路。', 'error');
+        return;
+      }
+      const saved = checkpoint() || current;
+      setSourceDialogOpen(false);
+      setNotice(
+        `正在尝试同站线路 ${
+          selected.play_source || '默认线路'
+        }，将保留当前进度。${match.exact ? '' : '请核对集序。'}`,
+        'source'
+      );
+      void prepare(
+        {
+          ...saved,
+          detail: selected,
+          episode: match.index,
+          episodeTitle:
+            selected.episode_titles?.[match.index] || current.episodeTitle,
+          reason: 'source-switch',
+        },
+        true,
+        true
+      );
+    },
+    [checkpoint, prepare, setNotice]
+  );
+
   const returnToPrevious = useCallback(() => {
     if (!previousRef.current) return;
     const saved = previousRef.current;
@@ -1278,8 +1577,8 @@ export default function PlaybackPageClient() {
               return;
             committedRef.current = selected;
             if (
-              previousRef.current?.detail.source === selected.detail.source &&
-              previousRef.current?.detail.id === selected.detail.id
+              previousRef.current &&
+              samePlaybackGroup(previousRef.current.detail, selected.detail)
             ) {
               previousRef.current = null;
               setCanReturn(false);
@@ -1315,6 +1614,7 @@ export default function PlaybackPageClient() {
               title: selected.detail.title,
               year: selected.detail.year,
               episodeNumber: selected.episode + 1,
+              playGroupId: selected.detail.play_group_id,
             });
             const url = new URL(window.location.href);
             url.searchParams.set('source', selected.detail.source);
@@ -1322,6 +1622,9 @@ export default function PlaybackPageClient() {
             url.searchParams.set('title', selected.detail.title);
             url.searchParams.set('year', selected.detail.year || '');
             url.searchParams.delete('prefer');
+            if (selected.detail.play_group_id)
+              url.searchParams.set('group', selected.detail.play_group_id);
+            else url.searchParams.delete('group');
             // History remains the resume source; an explicit episode link is respected on entry only.
             url.searchParams.delete('episode');
             internalRouteRef.current = playbackEntryKey(
@@ -1759,6 +2062,7 @@ export default function PlaybackPageClient() {
       value={episode + 1}
       onChange={changeEpisode}
       onSourceChange={changeSource}
+      onGroupChange={changeGroup}
       currentSource={detail?.source || ''}
       currentId={detail?.id || ''}
       currentState={
@@ -1793,7 +2097,62 @@ export default function PlaybackPageClient() {
       }
     />
   );
-  const status = (
+  const status = sourceConsent ? (
+    <div className='pointer-events-auto absolute inset-0 z-40 flex items-center justify-center bg-black/75 p-5 text-white'>
+      <section
+        role='region'
+        aria-label='线路暂停推荐'
+        className='max-w-md rounded-xl bg-black/80 p-5 text-center'
+      >
+        <p className='mb-4'>
+          这条线路已暂停推荐。你可以继续尝试，或选择其他线路。
+        </p>
+        <p className='mb-4 text-sm text-gray-300'>
+          {sourceConsent.detail.source_name} ·{' '}
+          {getEpisodeLabel(sourceConsent.detail, sourceConsent.episode)}
+          {sourceConsent.time > 0
+            ? ` · ${formatPlaybackTime(sourceConsent.time)}`
+            : ''}
+        </p>
+        <div className='flex flex-wrap justify-center gap-3'>
+          <button
+            type='button'
+            className='rounded-lg bg-green-600 px-4 py-2 focus-visible:ring-2 focus-visible:ring-white'
+            onClick={() => {
+              const candidate = sourceConsent;
+              allowedSourcesRef.current.add(
+                sourceKey(candidate.detail.source, candidate.detail.id)
+              );
+              setSourceConsent(null);
+              void prepare(
+                { ...candidate, generation: 0 },
+                candidate.reason === 'source-switch',
+                candidate.reason === 'source-switch'
+              );
+            }}
+          >
+            继续此线路
+          </button>
+          <button
+            type='button'
+            className='rounded-lg bg-white/15 px-4 py-2 focus-visible:ring-2 focus-visible:ring-white'
+            onClick={openSources}
+          >
+            选择其他线路
+          </button>
+          {target && (
+            <button
+              type='button'
+              className='rounded-lg px-3 py-2 underline focus-visible:ring-2 focus-visible:ring-white'
+              onClick={() => setSourceConsent(null)}
+            >
+              保留当前线路
+            </button>
+          )}
+        </div>
+      </section>
+    </div>
+  ) : (
     <PlaybackStatus
       playback={playback}
       resolving={resolving || preparingTarget}

@@ -2,28 +2,33 @@ import { API_CONFIG, ApiSite, getConfig } from '@/lib/config';
 import { SearchResult } from '@/lib/types';
 import { cleanHtmlTags } from '@/lib/utils';
 
+import {
+  type MacCmsItem as ApiSearchItem,
+  buildMacCmsUrl,
+  parseMacCmsResponse,
+} from './maccms';
 import { parseHlsUrlsFromText, parsePlaySources } from './play-source';
-import { fetchTextWithTimeout, throwIfAborted } from './request-control';
+import { throwIfAborted } from './request-control';
 import { metadataCacheTtl, SearchRequestCache } from './search-cache';
-
-interface ApiSearchItem {
-  vod_id?: string | number | null;
-  vod_name: string;
-  vod_pic?: string;
-  vod_play_url?: string | null;
-  vod_play_from?: string | null;
-  vod_class?: string;
-  vod_year?: string;
-  vod_content?: string;
-  vod_douban_id?: number;
-  type_name?: string;
-}
+import { safeFetchText } from './sources/safe-fetch';
 
 type IdentifiedApiSearchItem = ApiSearchItem & { vod_id: string | number };
 
-interface ApiSearchResponse {
-  list?: ApiSearchItem[];
-  pagecount?: number | string;
+async function fetchSourceText(
+  url: string,
+  headers: Record<string, string>,
+  signal: AbortSignal
+) {
+  const result = await safeFetchText(url, {
+    signal,
+    headers,
+    timeoutMs: 5000,
+    maxBytes: 2 * 1024 * 1024,
+  });
+  if (result.status < 200 || result.status >= 300)
+    throw new Error(`Source request returned HTTP ${result.status}`);
+  throwIfAborted(signal);
+  return result.text;
 }
 
 export interface DownstreamOptions {
@@ -55,6 +60,7 @@ function cacheKey(
     apiSite.name,
     apiSite.api,
     apiSite.detail || '',
+    apiSite.state || 'active',
     kind,
     value,
   ]);
@@ -65,32 +71,42 @@ function toSearchResult(
   apiSite: ApiSite
 ): SearchResult {
   let playSource = parsePlaySources(item.vod_play_url, item.vod_play_from);
-  if (!playSource.episodes.length && item.vod_content) {
+  if (!playSource.episodes.length && typeof item.vod_content === 'string') {
     playSource = parseHlsUrlsFromText(item.vod_content);
   }
   return {
     id: String(item.vod_id),
     title: item.vod_name.trim().replace(/\s+/g, ' '),
-    poster: item.vod_pic || '',
+    poster: typeof item.vod_pic === 'string' ? item.vod_pic : '',
     ...playSource,
     source: apiSite.key,
     source_name: apiSite.name,
-    class: item.vod_class,
+    source_state: apiSite.state || 'active',
+    class: typeof item.vod_class === 'string' ? item.vod_class : undefined,
     year: String(item.vod_year || '').match(/\d{4}/)?.[0] || 'unknown',
-    desc: cleanHtmlTags(item.vod_content || ''),
-    type_name: item.type_name,
-    douban_id: item.vod_douban_id,
+    desc: cleanHtmlTags(
+      typeof item.vod_content === 'string' ? item.vod_content : ''
+    ),
+    type_name: typeof item.type_name === 'string' ? item.type_name : undefined,
+    douban_id:
+      typeof item.vod_douban_id === 'number' &&
+      Number.isFinite(item.vod_douban_id)
+        ? item.vod_douban_id
+        : undefined,
   };
 }
 
-function validItems(data: ApiSearchResponse): IdentifiedApiSearchItem[] {
+function validItems(data: {
+  list?: ApiSearchItem[];
+}): IdentifiedApiSearchItem[] {
   if (!Array.isArray(data?.list)) return [];
   return data.list.filter(
     (item): item is IdentifiedApiSearchItem =>
       item &&
       (typeof item.vod_id === 'string' || typeof item.vod_id === 'number') &&
       /^[\w-]+$/.test(String(item.vod_id)) &&
-      typeof item.vod_name === 'string'
+      typeof item.vod_name === 'string' &&
+      Boolean(item.vod_name.trim())
   );
 }
 
@@ -101,6 +117,8 @@ export function searchPageFromApi(
   page = 1,
   options: DownstreamOptions = {}
 ): Promise<SearchPage> {
+  if (apiSite.state === 'paused' || apiSite.state === 'archived')
+    return Promise.reject(new Error('该来源不参与新搜索'));
   const normalizedQuery = query.trim().replace(/\s+/g, ' ');
   const pageNumber = Math.max(1, Math.floor(page));
   return pageCache.get(
@@ -111,18 +129,15 @@ export function searchPageFromApi(
       options.cacheScope
     ),
     async (signal) => {
-      const path =
-        pageNumber === 1
-          ? API_CONFIG.search.path + encodeURIComponent(normalizedQuery)
-          : API_CONFIG.search.pagePath
-              .replace('{query}', encodeURIComponent(normalizedQuery))
-              .replace('{page}', String(pageNumber));
-      const text = await fetchTextWithTimeout(
-        apiSite.api + path,
+      const text = await fetchSourceText(
+        buildMacCmsUrl(apiSite.api, {
+          query: normalizedQuery,
+          page: pageNumber,
+        }),
         API_CONFIG.search.headers,
         signal
       );
-      const data = JSON.parse(text) as ApiSearchResponse;
+      const data = parseMacCmsResponse(text);
       const pageCount = Number(data?.pagecount) || 1;
       return {
         results: validItems(data).map((item) => toSearchResult(item, apiSite)),
@@ -175,15 +190,15 @@ export function getDetailFromApi(
   id: string,
   options: DownstreamOptions = {}
 ): Promise<SearchResult> {
+  if (apiSite.state === 'archived')
+    return Promise.reject(new Error('这条线路已归档，无法读取新的详情'));
   return detailCache.get(
     cacheKey(apiSite, 'detail', id, options.cacheScope),
     async (signal) => {
-      const detailUrl = `${apiSite.api}${
-        API_CONFIG.detail.path
-      }${encodeURIComponent(id)}`;
+      const detailUrl = buildMacCmsUrl(apiSite.api, { id });
       // Transport failures and cancellation keep their original error. Only an
       // unsupported/empty JSON payload should try the configured HTML format.
-      const text = await fetchTextWithTimeout(
+      const text = await fetchSourceText(
         detailUrl,
         API_CONFIG.detail.headers,
         signal
@@ -191,7 +206,7 @@ export function getDetailFromApi(
       throwIfAborted(signal);
       let apiError: unknown;
       try {
-        const data = JSON.parse(text) as ApiSearchResponse;
+        const data = parseMacCmsResponse(text);
         const items = Array.isArray(data?.list) ? data.list : [];
         const exactMatch = items.find(
           (entry) =>
@@ -203,7 +218,8 @@ export function getDetailFromApi(
         );
         // Only an unambiguous single result may omit its ID. Never relabel an
         // explicitly different title or guess among several unidentified items.
-        const single = items.length === 1 ? items[0] : undefined;
+        const single =
+          items.length === 1 && !data.discardedItems ? items[0] : undefined;
         const unidentifiedSingle =
           single &&
           (single.vod_id === undefined || single.vod_id === null) &&
@@ -239,7 +255,7 @@ async function handleSpecialSourceDetail(
   const detailUrl = `${
     apiSite.detail
   }/index.php/vod/detail/id/${encodeURIComponent(id)}.html`;
-  const html = await fetchTextWithTimeout(
+  const html = await fetchSourceText(
     detailUrl,
     API_CONFIG.detail.headers,
     signal
@@ -260,6 +276,7 @@ async function handleSpecialSourceDetail(
     ...playSource,
     source: apiSite.key,
     source_name: apiSite.name,
+    source_state: apiSite.state || 'active',
     class: '',
     year: yearMatch?.[1] || 'unknown',
     desc: cleanHtmlTags(descMatch?.[1] || ''),

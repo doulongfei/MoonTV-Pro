@@ -1,4 +1,4 @@
-import { getAvailableApiSites } from '@/lib/config';
+import { getDetailApiSite } from '@/lib/config';
 import { SearchResult } from '@/lib/types';
 
 import { getDetailFromApi, searchFromApi } from './downstream';
@@ -7,6 +7,7 @@ interface FetchVideoDetailOptions {
   source: string;
   id: string;
   fallbackTitle?: string;
+  signal?: AbortSignal;
 }
 
 /**
@@ -18,16 +19,19 @@ export async function fetchVideoDetail({
   source,
   id,
   fallbackTitle = '',
+  signal,
 }: FetchVideoDetailOptions): Promise<SearchResult> {
   // 优先通过搜索接口查找精确匹配
-  const apiSites = await getAvailableApiSites();
-  const apiSite = apiSites.find((site) => site.key === source);
+  const { site: apiSite, state } = await getDetailApiSite(source, signal);
+  if (state === 'archived') throw new Error('这条线路已归档，不再读取新的详情');
   if (!apiSite) {
     throw new Error('无效的API来源');
   }
   if (fallbackTitle) {
     try {
-      const searchData = await searchFromApi(apiSite, fallbackTitle.trim());
+      const searchData = await searchFromApi(apiSite, fallbackTitle.trim(), {
+        signal,
+      });
       const exactMatch = searchData.find(
         (item: SearchResult) =>
           item.source.toString() === source.toString() &&
@@ -42,7 +46,7 @@ export async function fetchVideoDetail({
   }
 
   // 调用 /api/detail 接口
-  const detail = await getDetailFromApi(apiSite, id);
+  const detail = await getDetailFromApi(apiSite, id, { signal });
   if (!detail) {
     throw new Error('获取视频详情失败');
   }

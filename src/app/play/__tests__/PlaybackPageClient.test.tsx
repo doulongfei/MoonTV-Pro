@@ -16,6 +16,7 @@ import {
   loadPlayRecord,
   savePlayRecord,
 } from '@/lib/db.client';
+import { parsePlaySources } from '@/lib/play-source';
 import { emptyPlaybackMetrics } from '@/lib/player/metrics';
 import { recordSuccessfulSource } from '@/lib/player/source-selection';
 import type { PlaybackAttachOptions } from '@/lib/player/types';
@@ -286,8 +287,24 @@ beforeEach(() => {
   );
 
   mockSelector.mockImplementation(
-    ({ availableSources = [], onSourceChange, totalEpisodes, onChange }) => (
+    ({
+      availableSources = [],
+      onSourceChange,
+      totalEpisodes,
+      onChange,
+      currentVideo,
+      onGroupChange,
+    }) => (
       <section aria-label='测试选集与线路'>
+        {currentVideo?.play_groups?.map((group) => (
+          <button
+            key={group.id}
+            type='button'
+            onClick={() => onGroupChange?.(group.id)}
+          >
+            切换组 {group.name}
+          </button>
+        ))}
         {availableSources.map((source) => (
           <button
             key={source.source}
@@ -1168,4 +1185,213 @@ describe('playback page session integration', () => {
       expect(detailRequests[0].source).toBe(aggregate ? 'b' : 'a');
     }
   );
+});
+
+describe('source lifecycle and alternate playback groups', () => {
+  it('waits for explicit consent on paused direct entry, then keeps episode changes within the same visit', async () => {
+    const source: SearchResult = { ...film('a'), source_state: 'paused' };
+    details.set('a', source);
+    enter(source, 1);
+    window.history.replaceState(
+      null,
+      '',
+      `/play?source=a&id=${source.id}&episode=1`
+    );
+    render(<PlaybackPageClient />);
+    await screen.findByText(
+      '这条线路已暂停推荐。你可以继续尝试，或选择其他线路。'
+    );
+    expect(attachments).toHaveLength(0);
+    expect(mockSave).not.toHaveBeenCalled();
+    expect(mockSearch).toHaveBeenCalledWith(
+      source.title,
+      expect.any(AbortSignal),
+      expect.any(Function)
+    );
+    fireEvent.click(screen.getByRole('button', { name: '继续此线路' }));
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    await ready(attachments[0], 50);
+    fireEvent.click(screen.getByRole('button', { name: '播放第 2 集' }));
+    await waitFor(() => expect(attachments).toHaveLength(2));
+    expect(attachments[1].url).toBe(source.episodes[1]);
+    expect(
+      screen.queryByRole('button', { name: '继续此线路' })
+    ).not.toBeInTheDocument();
+  });
+
+  it('does not interrupt a committed visit when its source becomes paused before the next episode', async () => {
+    const source = film('a');
+    details.set('a', source);
+    enter(source, 1);
+    render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    await ready(attachments[0], 100);
+    details.set('a', { ...source, source_state: 'paused' });
+    fireEvent.click(screen.getByRole('button', { name: '播放第 2 集' }));
+    await waitFor(() => expect(attachments).toHaveLength(2));
+    expect(attachments[1].url).toBe(source.episodes[1]);
+    expect(
+      screen.queryByRole('button', { name: '继续此线路' })
+    ).not.toBeInTheDocument();
+  });
+
+  it('keeps archived-entry history and requires choosing another source instead of autoplaying an unrelated fallback', async () => {
+    const original = film('a');
+    const alternative = film('b');
+    details.set('b', alternative);
+    mockRecords.mockResolvedValue({
+      [generateStorageKey('a', original.id)]: record(original, 3, 125),
+    });
+    const fetchDetail = global.fetch;
+    global.fetch = jest.fn(async (input, options) => {
+      if (
+        new URL(String(input), window.location.origin).searchParams.get(
+          'source'
+        ) === 'a'
+      )
+        return {
+          ok: false,
+          status: 410,
+          json: async () => ({ code: 'SOURCE_ARCHIVED' }),
+        } as Response;
+      return fetchDetail(input, options);
+    });
+    enter(original);
+    window.history.replaceState(null, '', `/play?source=a&id=${original.id}`);
+    render(<PlaybackPageClient />);
+    await screen.findByText(/已保留第3集 · 2:05/);
+    await deliverSources([alternative]);
+    expect(attachments).toHaveLength(0);
+    expect(mockSave).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '选择 b' }));
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    expect(attachments[0].url).toBe(alternative.episodes[2]);
+    expect(attachments[0].options.startTime).toBe(125);
+  });
+
+  it('keeps current media and progress when a later detail refresh is blocked by archival', async () => {
+    const original = film('a');
+    details.set('a', original);
+    enter(original, 1);
+    render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    await ready(attachments[0], 180);
+    const destroyCount = jest.mocked(playback.destroy).mock.calls.length;
+    global.fetch = jest.fn(
+      async () =>
+        ({
+          ok: false,
+          status: 410,
+          json: async () => ({ code: 'SOURCE_ARCHIVED' }),
+        } as Response)
+    );
+    fireEvent.click(screen.getByRole('button', { name: '播放第 2 集' }));
+    await screen.findAllByText(
+      '这条线路已归档。当前进度已保留，请选择其他线路。'
+    );
+    expect(attachments).toHaveLength(1);
+    expect(attachments[0].detach).not.toHaveBeenCalled();
+    expect(playback.destroy).toHaveBeenCalledTimes(destroyCount);
+    expect(mockSave).toHaveBeenCalledWith(
+      'a',
+      original.id,
+      expect.objectContaining({ play_time: 180 })
+    );
+  });
+
+  it('restores the saved group instead of the current default after upstream groups and episodes reorder', async () => {
+    const source: SearchResult = {
+      ...film('a'),
+      ...parsePlaySources(
+        '第1集$https://a.example/1.m3u8#第2集$https://a.example/2.m3u8#第3集$https://a.example/3.m3u8$$$第2集$https://b.example/2.m3u8?fresh#第1集$https://b.example/1.m3u8',
+        '主线$$$备用'
+      ),
+    };
+    const group = source.play_groups?.find((entry) => entry.name === '备用');
+    details.set('a', source);
+    mockRecords.mockResolvedValue({
+      [generateStorageKey('a', source.id)]: {
+        ...record(source, 2, 99),
+        play_group_id: group?.id,
+        play_source: '备用',
+      },
+    });
+    enter(source);
+    render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    expect(attachments[0].url).toBe('https://b.example/2.m3u8?fresh');
+    expect(attachments[0].options.startTime).toBe(99);
+    await ready(attachments[0]);
+    expect(mockSave).toHaveBeenCalledWith(
+      'a',
+      source.id,
+      expect.objectContaining({
+        play_group_id: group?.id,
+        index: 1,
+        episode_key: 'episode:2',
+      })
+    );
+  });
+
+  it('keeps the original group return snapshot until a same-site alternative has succeeded', async () => {
+    const source: SearchResult = {
+      ...film('a'),
+      ...parsePlaySources(
+        '第1集$https://a.example/1.m3u8$$$第1集$https://b.example/1.m3u8',
+        '主线$$$备用'
+      ),
+    };
+    details.set('a', source);
+    enter(source, 1);
+    const view = render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    await ready(attachments[0], 120);
+    fireEvent.click(screen.getByRole('button', { name: '切换组 备用' }));
+    await waitFor(() => expect(attachments).toHaveLength(2));
+    expect(attachments[1].url).toBe('https://b.example/1.m3u8');
+    expect(attachments[1].options.startTime).toBe(120);
+    await ready(attachments[1], 140);
+    view.rerender(<PlaybackPageClient />);
+    const back = screen.getAllByRole('button', { name: /返回原线路/ })[0];
+    fireEvent.click(back);
+    await waitFor(() => expect(attachments).toHaveLength(3));
+    expect(attachments[2].url).toBe('https://a.example/1.m3u8');
+    expect(attachments[2].options.startTime).toBe(120);
+  });
+});
+
+describe('unavailable recorded playback groups', () => {
+  it('never retries into the default group silently and lets the viewer explicitly choose the remaining group', async () => {
+    const source: SearchResult = {
+      ...film('a'),
+      ...parsePlaySources(
+        '第1集$https://a.example/1.m3u8#第2集$https://a.example/2.m3u8',
+        '当前组'
+      ),
+    };
+    details.set('a', source);
+    mockRecords.mockResolvedValue({
+      [generateStorageKey('a', source.id)]: {
+        ...record(source, 2, 77),
+        play_group_id: 'name:removed',
+        play_source: '旧组',
+      },
+    });
+    enter(source);
+    render(<PlaybackPageClient />);
+    await screen.findByText(
+      '记录中的播放组已不可用。集数和进度尚未更改，请选择同站备用线路或其他来源。'
+    );
+    expect(attachments).toHaveLength(0);
+    expect(mockSave).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '重试当前线路' }));
+    await screen.findAllByText(
+      '所选播放组已不可用。当前集数和进度已保留，请选择同站备用线路或其他来源。'
+    );
+    expect(attachments).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: '切换组 当前组' }));
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    expect(attachments[0].url).toBe('https://a.example/2.m3u8');
+    expect(attachments[0].options.startTime).toBe(77);
+  });
 });

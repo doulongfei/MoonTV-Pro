@@ -1,4 +1,4 @@
-import { availableApiSites, getConfig } from '@/lib/config';
+import { getAvailableApiSites, getConfig } from '@/lib/config';
 import { createRequestScope, throwIfAborted } from '@/lib/request-control';
 import { searchSources, sourceCacheScope } from '@/lib/search-service';
 import {
@@ -7,7 +7,7 @@ import {
   SearchCompletion,
 } from '@/lib/search-types';
 
-export const runtime = 'edge';
+export const runtime = 'nodejs';
 
 const headers = {
   'Content-Type': 'text/event-stream; charset=utf-8',
@@ -24,7 +24,7 @@ export async function GET(request: Request) {
   try {
     const config = await getConfig(scope.signal);
     throwIfAborted(scope.signal);
-    const sites = availableApiSites(config);
+    const sites = await getAvailableApiSites(scope.signal);
     const encoder = new TextEncoder();
     let closed = false;
 
