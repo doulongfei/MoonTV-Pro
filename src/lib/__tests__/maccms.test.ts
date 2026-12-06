@@ -37,6 +37,30 @@ describe('MacCMS JSON contract', () => {
     });
   });
 
+  it.each([
+    '<!DOCTYPE html><html><body>Home</body></html>',
+    '\ufeff<!-- cached -->\n<html lang="zh"><body>Sign in</body></html>',
+    '<?xml version="1.0"?><!DOCTYPE html><html><body>Home</body></html>',
+  ])(
+    'explains HTML responses without reporting them as unsafe XML: %s',
+    (text) => {
+      expect(() => parseMacCmsResponse(text)).toThrow('接口返回了 HTML 网页');
+    }
+  );
+
+  it('continues to reject a real XML DTD and accepts HTML inside a video description', () => {
+    expect(() =>
+      parseMacCmsResponse(
+        '<!DOCTYPE rss SYSTEM "https://example.com/feed.dtd"><rss><list/></rss>'
+      )
+    ).toThrow('DTD');
+    expect(
+      parseMacCmsResponse(
+        '{"list":[{"vod_id":"1","vod_name":"Title","vod_content":"<html>description</html>"}]}'
+      ).list[0].vod_id
+    ).toBe('1');
+  });
+
   it('filters malformed entries and normalizes optional fields before any consumer reads them', () => {
     const result = parseMacCmsResponse(
       JSON.stringify({

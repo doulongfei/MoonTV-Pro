@@ -935,7 +935,9 @@ describe('video source workbench', () => {
     fireEvent.click(screen.getByRole('button', { name: /重试.*未完成项/ }));
     expect(onCommand).toHaveBeenLastCalledWith('job-one', 'retry');
     expect(
-      screen.getAllByText('已停止，保留 1 项结果，1 项尚未检查。')
+      screen.getAllByText(
+        '已停止，已处理 1 / 2 项，剩余 1 项；通过 1 项，异常 0 项。已有结果已保留。'
+      )
     ).toHaveLength(2);
   });
 });

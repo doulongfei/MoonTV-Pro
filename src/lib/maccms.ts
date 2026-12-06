@@ -101,6 +101,20 @@ export function parseMacCmsResponse(text: string): MacCmsResponse {
   )
     throw new Error('接口内容超过 2 MB 上限，已停止解析');
   const input = text.replace(/^\uFEFF/, '').trimStart();
+  // An HTTP 200 login/home/error page is not an XML video API. Keep this
+  // distinction ahead of the strict XML parser without relaxing its DTD rules.
+  const opening = input
+    .slice(0, 4096)
+    .replace(/^(?:\s*<\?xml\b[^?]*\?>|\s*<!--[\s\S]*?-->)+/i, '')
+    .trimStart();
+  if (
+    /^(?:<!doctype\s+html\b|<html(?:\s|>)|<head(?:\s|>)|<body(?:\s|>))/i.test(
+      opening
+    )
+  )
+    throw new Error(
+      '接口返回了 HTML 网页，无法读取影片数据；请确认填写的是公开的 JSON/XML 采集接口，而不是网站首页或登录页'
+    );
   const format = input.startsWith('<') ? 'xml' : 'json';
   let data: unknown;
   if (format === 'xml') data = parseMacCmsXml(input);
