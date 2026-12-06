@@ -44,6 +44,7 @@ interface ActiveSession {
   hls: Hls | null;
   dispose: () => void;
   chooseQuality: (index: number) => void;
+  setPaused: (paused: boolean) => void;
 }
 
 const INITIAL_STATE: PlaybackState = {
@@ -141,6 +142,7 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
         hls: null,
         dispose: () => undefined,
         chooseQuality: () => undefined,
+        setPaused: () => undefined,
       };
       sessionRef.current = session;
       qualityRef.current = -1;
@@ -579,6 +581,32 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
         } catch {
           fail(lastFailure.message);
         }
+      };
+
+      session.setPaused = (paused: boolean) => {
+        if (!isCurrent() || terminal) return;
+        const now = performance.now();
+        session.paused = paused;
+        ignorePause = false;
+        playRequested = false;
+        if (paused) {
+          closeRebuffer(now);
+          budget.pause(now);
+          video.pause();
+          updateState({ status: 'paused' });
+          return;
+        }
+        lastProgressAt = now;
+        if (targetWaitStartedAt !== null) targetWaitStartedAt = now;
+        if (deferredFatalFailure) {
+          lastFailure = deferredFatalFailure;
+          deferredFatalFailure = null;
+          if (lastFailure.permanent) fail(lastFailure.message);
+          else recover(lastFailure.kind);
+          return;
+        }
+        updateState({ status: 'loading' });
+        requestPlay();
       };
 
       const listen = (name: string, callback: () => void) => {
@@ -1060,6 +1088,10 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
     sessionRef.current?.chooseQuality(index);
   }, []);
 
+  const setPaused = useCallback((paused: boolean) => {
+    sessionRef.current?.setPaused(paused);
+  }, []);
+
   const getPlaybackIntent = useCallback((): PlaybackIntent | null => {
     const current = sessionRef.current;
     if (!current) return null;
@@ -1116,6 +1148,7 @@ export function usePlaybackSession({ preference }: PlaybackSessionOptions) {
     destroy,
     retry,
     setQuality,
+    setPaused,
     getPlaybackIntent,
     status: state.status,
     state,

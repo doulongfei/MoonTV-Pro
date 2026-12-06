@@ -9,6 +9,7 @@ import {
 import { act, renderHook } from '@testing-library/react';
 
 import {
+  DEFAULT_PLAYBACK_PREFERENCES,
   getPlaybackPreferences,
   PLAYBACK_PREFERENCES_KEY,
   savePlaybackPreferences,
@@ -16,16 +17,36 @@ import {
 } from '../preferences';
 
 describe('playback preferences', () => {
+  it('persists viewing controls without accepting invalid speed or volume values', () => {
+    savePlaybackPreferences({
+      volume: 0.2,
+      muted: true,
+      rate: 1.25,
+      autoNext: false,
+      autoMini: true,
+      subtitleLanguage: 'off',
+    });
+    expect(getPlaybackPreferences()).toMatchObject({
+      volume: 0.2,
+      muted: true,
+      rate: 1.25,
+      autoNext: false,
+      autoMini: true,
+      subtitleLanguage: 'off',
+    });
+    savePlaybackPreferences({ volume: 99, rate: 1.234 });
+    expect(getPlaybackPreferences()).toMatchObject({ volume: 1, rate: 1 });
+  });
   beforeEach(() => window.localStorage.clear());
   afterEach(() => {
     jest.restoreAllMocks();
-    act(() => savePlaybackPreferences({ mode: 'smooth', diagnostics: false }));
+    act(() => savePlaybackPreferences(DEFAULT_PLAYBACK_PREFERENCES));
   });
 
   it('starts in smooth mode with diagnostics collapsed and removes obsolete flags', () => {
     window.localStorage.setItem('enableOptimization', 'false');
     window.localStorage.setItem('enable_blockad', 'true');
-    expect(getPlaybackPreferences()).toEqual({
+    expect(getPlaybackPreferences()).toMatchObject({
       mode: 'smooth',
       diagnostics: false,
     });
@@ -37,7 +58,7 @@ describe('playback preferences', () => {
     const first = renderHook(() => usePlaybackPreferences());
     const second = renderHook(() => usePlaybackPreferences());
     act(() => first.result.current.setPreferences({ mode: 'quality' }));
-    expect(second.result.current.preferences).toEqual({
+    expect(second.result.current.preferences).toMatchObject({
       mode: 'quality',
       diagnostics: false,
     });
@@ -46,7 +67,7 @@ describe('playback preferences', () => {
         diagnostics: !previous.diagnostics,
       }))
     );
-    expect(first.result.current.preferences).toEqual({
+    expect(first.result.current.preferences).toMatchObject({
       mode: 'quality',
       diagnostics: true,
     });
@@ -58,7 +79,7 @@ describe('playback preferences', () => {
       JSON.stringify({ mode: 'fastest', diagnostics: 'true' })
     );
     const hook = renderHook(() => usePlaybackPreferences());
-    expect(hook.result.current.preferences).toEqual({
+    expect(hook.result.current.preferences).toMatchObject({
       mode: 'smooth',
       diagnostics: false,
     });
@@ -69,7 +90,7 @@ describe('playback preferences', () => {
         new StorageEvent('storage', { key: PLAYBACK_PREFERENCES_KEY })
       );
     });
-    expect(hook.result.current.preferences).toEqual({
+    expect(hook.result.current.preferences).toMatchObject({
       mode: 'smooth',
       diagnostics: false,
     });
@@ -82,7 +103,7 @@ describe('playback preferences', () => {
     );
     expect(getPlaybackPreferences().mode).toBe('quality');
     window.localStorage.setItem(PLAYBACK_PREFERENCES_KEY, '{broken');
-    expect(getPlaybackPreferences()).toEqual({
+    expect(getPlaybackPreferences()).toMatchObject({
       mode: 'smooth',
       diagnostics: false,
     });
@@ -99,7 +120,7 @@ describe('playback preferences', () => {
     act(() => first.result.current.setPreferences({ mode: 'quality' }));
     expect(getPlaybackPreferences().mode).toBe('quality');
     act(() => second.result.current.setPreferences({ diagnostics: true }));
-    expect(first.result.current.preferences).toEqual({
+    expect(first.result.current.preferences).toMatchObject({
       mode: 'quality',
       diagnostics: true,
     });
@@ -109,6 +130,6 @@ describe('playback preferences', () => {
       JSON.parse(
         window.localStorage.getItem(PLAYBACK_PREFERENCES_KEY) ?? 'null'
       )
-    ).toEqual({ mode: 'quality', diagnostics: false });
+    ).toMatchObject({ mode: 'quality', diagnostics: false });
   });
 });

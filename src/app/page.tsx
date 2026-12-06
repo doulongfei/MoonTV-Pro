@@ -1,20 +1,20 @@
-/* eslint-disable @typescript-eslint/no-explicit-any, react-hooks/exhaustive-deps, no-console */
-
 'use client';
 
-import { ChevronRight } from 'lucide-react';
+import { ChevronRight, X } from 'lucide-react';
 import Link from 'next/link';
-import { Suspense, useEffect, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 
-// 客户端收藏 API
+import { splitRecordKey, watchStatus } from '@/lib/continue-watching';
 import {
   clearAllFavorites,
   getAllFavorites,
   getAllPlayRecords,
+  getFavoritesSnapshot,
+  getPlayRecordsSnapshot,
   subscribeToDataUpdates,
 } from '@/lib/db.client';
 import { getDoubanCategories } from '@/lib/douban.client';
-import { DoubanItem } from '@/lib/types';
+import type { DoubanItem, Favorite, PlayRecord } from '@/lib/types';
 
 import CapsuleSwitch from '@/components/CapsuleSwitch';
 import ContinueWatching from '@/components/ContinueWatching';
@@ -23,135 +23,267 @@ import ScrollableRow from '@/components/ScrollableRow';
 import { useSite } from '@/components/SiteProvider';
 import VideoCard from '@/components/VideoCard';
 
+function CatalogSection({
+  kind,
+  title,
+}: {
+  kind: 'movie' | 'tv';
+  title: string;
+}) {
+  const [items, setItems] = useState<DoubanItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError('');
+    void getDoubanCategories(
+      kind === 'movie'
+        ? { kind, category: '热门', type: '全部' }
+        : { kind, category: 'tv', type: 'tv' },
+      controller.signal
+    )
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        if (result.code !== 200)
+          throw new Error(result.message || `${title}暂时无法加载`);
+        setItems(result.list);
+      })
+      .catch((reason) => {
+        if (!controller.signal.aborted)
+          setError(
+            reason instanceof Error ? reason.message : `${title}暂时无法加载`
+          );
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [kind, title, revision]);
+  return (
+    <section aria-label={title} className='mb-8'>
+      <div className='mb-4 flex items-center justify-between'>
+        <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
+          {title}
+        </h2>
+        <Link
+          href={`/douban?type=${kind}`}
+          className='flex items-center rounded text-sm text-gray-500 focus-visible:ring-2 focus-visible:ring-green-500 dark:text-gray-400'
+          aria-label={`查看更多${title}`}
+        >
+          查看更多
+          <ChevronRight aria-hidden='true' className='ml-1 h-4 w-4' />
+        </Link>
+      </div>
+      {error && (
+        <div
+          role='alert'
+          className='mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200'
+        >
+          {title}暂时无法加载。{error}
+          <button
+            type='button'
+            disabled={loading}
+            onClick={() => setRevision((value) => value + 1)}
+            className='ml-3 rounded px-2 py-1 underline focus-visible:ring-2 focus-visible:ring-green-500'
+          >
+            重试{title}
+          </button>
+        </div>
+      )}
+      <ScrollableRow>
+        {loading && !items.length
+          ? Array.from({ length: 8 }, (_, index) => (
+              <div
+                key={index}
+                aria-label={`正在加载${title}`}
+                className='w-24 min-w-[96px] sm:w-44 sm:min-w-[180px]'
+              >
+                <div className='aspect-[2/3] animate-pulse rounded-lg bg-gray-200 dark:bg-gray-800' />
+              </div>
+            ))
+          : items.map((item) => (
+              <div
+                key={item.id}
+                className='w-24 min-w-[96px] sm:w-44 sm:min-w-[180px]'
+              >
+                <VideoCard
+                  from='douban'
+                  title={item.title}
+                  poster={item.poster}
+                  douban_id={item.id}
+                  rate={item.rate}
+                  year={item.year}
+                  type={kind}
+                />
+              </div>
+            ))}
+      </ScrollableRow>
+      {!loading && !error && !items.length && (
+        <p className='py-4 text-sm text-gray-500'>暂无{title}内容</p>
+      )}
+    </section>
+  );
+}
+
 function HomeClient() {
   const [activeTab, setActiveTab] = useState<'home' | 'favorites'>('home');
-  const [hotMovies, setHotMovies] = useState<DoubanItem[]>([]);
-  const [hotTvShows, setHotTvShows] = useState<DoubanItem[]>([]);
-  const [loading, setLoading] = useState(true);
   const { announcement } = useSite();
-
   const [showAnnouncement, setShowAnnouncement] = useState(false);
+  const announcementRef = useRef<HTMLDivElement>(null);
+  const [favorites, setFavorites] = useState<Record<string, Favorite>>({});
+  const [records, setRecords] = useState<Record<string, PlayRecord>>({});
+  const [favoritesLoading, setFavoritesLoading] = useState(true);
+  const [favoriteError, setFavoriteError] = useState('');
+  const [historyError, setHistoryError] = useState('');
+  const [favoriteRevision, setFavoriteRevision] = useState(0);
+  const [clearing, setClearing] = useState(false);
+  const clearBusy = useRef(false);
 
-  // 检查公告弹窗状态
   useEffect(() => {
-    if (typeof window !== 'undefined' && announcement) {
-      const hasSeenAnnouncement = localStorage.getItem('hasSeenAnnouncement');
-      if (hasSeenAnnouncement !== announcement) {
-        setShowAnnouncement(true);
-      } else {
-        setShowAnnouncement(Boolean(!hasSeenAnnouncement && announcement));
-      }
+    if (!announcement) return;
+    try {
+      setShowAnnouncement(
+        localStorage.getItem('hasSeenAnnouncement') !== announcement
+      );
+    } catch {
+      setShowAnnouncement(true);
     }
   }, [announcement]);
-
-  // 收藏夹数据
-  type FavoriteItem = {
-    id: string;
-    source: string;
-    title: string;
-    poster: string;
-    episodes: number;
-    source_name: string;
-    currentEpisode?: number;
-    search_title?: string;
+  const closeAnnouncement = () => {
+    setShowAnnouncement(false);
+    try {
+      localStorage.setItem('hasSeenAnnouncement', announcement || '');
+    } catch {
+      /* Page remains usable without storage. */
+    }
   };
-
-  const [favoriteItems, setFavoriteItems] = useState<FavoriteItem[]>([]);
-
   useEffect(() => {
-    const fetchDoubanData = async () => {
-      try {
-        setLoading(true);
-
-        // 并行获取热门电影和热门剧集
-        const [moviesData, tvShowsData] = await Promise.all([
-          getDoubanCategories({
-            kind: 'movie',
-            category: '热门',
-            type: '全部',
-          }),
-          getDoubanCategories({ kind: 'tv', category: 'tv', type: 'tv' }),
-        ]);
-
-        if (moviesData.code === 200) {
-          setHotMovies(moviesData.list);
-        }
-
-        if (tvShowsData.code === 200) {
-          setHotTvShows(tvShowsData.list);
-        }
-      } catch (error) {
-        console.error('获取豆瓣数据失败:', error);
-      } finally {
-        setLoading(false);
+    if (!showAnnouncement) return;
+    const previous = document.activeElement as HTMLElement | null;
+    announcementRef.current
+      ?.querySelector<HTMLButtonElement>('button')
+      ?.focus();
+    const key = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setShowAnnouncement(false);
+      }
+      if (event.key !== 'Tab') return;
+      const buttons =
+        announcementRef.current?.querySelectorAll<HTMLButtonElement>('button');
+      const first = buttons?.[0],
+        last = buttons?.[buttons.length - 1];
+      if (!first || !last) return;
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
       }
     };
+    document.addEventListener('keydown', key);
+    return () => {
+      document.removeEventListener('keydown', key);
+      previous?.focus();
+    };
+  }, [showAnnouncement]);
 
-    fetchDoubanData();
-  }, []);
-
-  // 处理收藏数据更新的函数
-  const updateFavoriteItems = async (allFavorites: Record<string, any>) => {
-    const allPlayRecords = await getAllPlayRecords();
-
-    // 根据保存时间排序（从近到远）
-    const sorted = Object.entries(allFavorites)
-      .sort(([, a], [, b]) => b.save_time - a.save_time)
-      .map(([key, fav]) => {
-        const plusIndex = key.indexOf('+');
-        const source = key.slice(0, plusIndex);
-        const id = key.slice(plusIndex + 1);
-
-        // 查找对应的播放记录，获取当前集数
-        const playRecord = allPlayRecords[key];
-        const currentEpisode = playRecord?.index;
-
-        return {
-          id,
-          source,
-          title: fav.title,
-          year: fav.year,
-          poster: fav.cover,
-          episodes: fav.total_episodes,
-          source_name: fav.source_name,
-          currentEpisode,
-          search_title: fav?.search_title,
-        } as FavoriteItem;
-      });
-    setFavoriteItems(sorted);
-  };
-
-  // 当切换到收藏夹时加载收藏数据
   useEffect(() => {
     if (activeTab !== 'favorites') return;
-
-    const loadFavorites = async () => {
-      const allFavorites = await getAllFavorites();
-      await updateFavoriteItems(allFavorites);
-    };
-
-    loadFavorites();
-
-    // 监听收藏更新事件
-    const unsubscribe = subscribeToDataUpdates(
+    let active = true;
+    let favoriteVersion = 0;
+    let historyVersion = 0;
+    setFavoriteError('');
+    setHistoryError('');
+    setFavoritesLoading(true);
+    try {
+      const cached = getFavoritesSnapshot();
+      if (cached) {
+        setFavorites(cached);
+        setFavoritesLoading(false);
+      }
+      const history = getPlayRecordsSnapshot();
+      if (history) setRecords(history);
+    } catch {
+      /* Fresh requests below report errors separately. */
+    }
+    const stopFavorites = subscribeToDataUpdates<Record<string, Favorite>>(
       'favoritesUpdated',
-      (newFavorites: Record<string, any>) => {
-        updateFavoriteItems(newFavorites);
+      (value) => {
+        ++favoriteVersion;
+        if (active) {
+          setFavorites(value);
+          setFavoritesLoading(false);
+        }
       }
     );
+    const stopRecords = subscribeToDataUpdates<Record<string, PlayRecord>>(
+      'playRecordsUpdated',
+      (value) => {
+        ++historyVersion;
+        if (active) setRecords(value);
+      }
+    );
+    const favoriteStarted = favoriteVersion,
+      historyStarted = historyVersion;
+    // Favorites are committed immediately; optional progress never gates cards.
+    void getAllFavorites({ fresh: true })
+      .then((value) => {
+        if (active && favoriteVersion === favoriteStarted) setFavorites(value);
+      })
+      .catch((error) => {
+        if (active)
+          setFavoriteError(
+            error instanceof Error ? error.message : '收藏暂时无法读取'
+          );
+      })
+      .finally(() => {
+        if (active) setFavoritesLoading(false);
+      });
+    void getAllPlayRecords({ fresh: true, strict: true })
+      .then((value) => {
+        if (active && historyVersion === historyStarted) setRecords(value);
+      })
+      .catch(() => {
+        if (active) setHistoryError('观看进度暂时无法同步，收藏仍可直接播放。');
+      });
+    return () => {
+      active = false;
+      stopFavorites();
+      stopRecords();
+    };
+  }, [activeTab, favoriteRevision]);
 
-    return unsubscribe;
-  }, [activeTab]);
-
-  const handleCloseAnnouncement = (announcement: string) => {
-    setShowAnnouncement(false);
-    localStorage.setItem('hasSeenAnnouncement', announcement); // 记录已查看弹窗
+  const favoriteItems = useMemo(
+    () =>
+      Object.entries(favorites).sort(
+        ([, left], [, right]) => right.save_time - left.save_time
+      ),
+    [favorites]
+  );
+  const clearFavorites = async () => {
+    if (clearBusy.current) return;
+    clearBusy.current = true;
+    setClearing(true);
+    setFavoriteError('');
+    try {
+      await clearAllFavorites();
+    } catch (error) {
+      setFavoriteError(
+        error instanceof Error ? error.message : '清空收藏失败，请重试'
+      );
+    } finally {
+      clearBusy.current = false;
+      setClearing(false);
+    }
   };
 
   return (
     <PageLayout>
-      <div className='px-2 sm:px-10 py-4 sm:py-8 overflow-visible'>
-        {/* 顶部 Tab 切换 */}
+      <div className='overflow-visible px-2 py-4 sm:px-10 sm:py-8'>
         <div className='mb-8 flex justify-center'>
           <CapsuleSwitch
             options={[
@@ -162,177 +294,126 @@ function HomeClient() {
             onChange={(value) => setActiveTab(value as 'home' | 'favorites')}
           />
         </div>
-
-        <div className='max-w-[95%] mx-auto'>
+        <div className='mx-auto max-w-[95%]'>
           {activeTab === 'favorites' ? (
-            // 收藏夹视图
-            <section className='mb-8'>
+            <section aria-label='收藏夹' className='mb-8'>
               <div className='mb-4 flex items-center justify-between'>
                 <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
-                  我的收藏
+                  收藏夹
                 </h2>
                 {favoriteItems.length > 0 && (
                   <button
-                    className='text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
-                    onClick={async () => {
-                      await clearAllFavorites();
-                      setFavoriteItems([]);
-                    }}
+                    type='button'
+                    disabled={clearing}
+                    onClick={clearFavorites}
+                    className='rounded px-3 py-2 text-sm text-gray-600 focus-visible:ring-2 focus-visible:ring-green-500 dark:text-gray-300'
                   >
-                    清空
+                    {clearing ? '正在清空…' : '清空收藏'}
                   </button>
                 )}
               </div>
-              <div className='justify-start grid grid-cols-3 gap-x-2 gap-y-14 sm:gap-y-20 px-0 sm:px-2 sm:grid-cols-[repeat(auto-fill,_minmax(11rem,_1fr))] sm:gap-x-8'>
-                {favoriteItems.map((item) => (
-                  <div key={item.id + item.source} className='w-full'>
-                    <VideoCard
-                      query={item.search_title}
-                      {...item}
-                      from='favorite'
-                      type={item.episodes > 1 ? 'tv' : ''}
-                    />
-                  </div>
-                ))}
-                {favoriteItems.length === 0 && (
-                  <div className='col-span-full text-center text-gray-500 py-8 dark:text-gray-400'>
-                    暂无收藏内容
-                  </div>
-                )}
+              {favoriteError && (
+                <div
+                  role='alert'
+                  className='mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200'
+                >
+                  {favoriteError}
+                  {favoriteItems.length ? '，下方保留已有收藏。' : ''}
+                  <button
+                    type='button'
+                    onClick={() => setFavoriteRevision((value) => value + 1)}
+                    className='ml-3 rounded px-2 py-1 underline focus-visible:ring-2 focus-visible:ring-green-500'
+                  >
+                    重试收藏
+                  </button>
+                </div>
+              )}
+              {historyError && (
+                <p role='status' className='mb-3 text-sm text-gray-500'>
+                  {historyError}
+                </p>
+              )}
+              <div className='grid grid-cols-3 gap-x-3 gap-y-6 sm:grid-cols-[repeat(auto-fill,_minmax(11rem,_1fr))] sm:gap-x-8'>
+                {favoritesLoading && !favoriteItems.length
+                  ? Array.from({ length: 6 }, (_, index) => (
+                      <div
+                        key={index}
+                        aria-label='正在加载收藏'
+                        className='aspect-[2/3] animate-pulse rounded-lg bg-gray-200 dark:bg-gray-800'
+                      />
+                    ))
+                  : favoriteItems.map(([key, favorite]) => {
+                      const [source, id] = splitRecordKey(key);
+                      const record = records[key];
+                      const status = record ? watchStatus(record) : undefined;
+                      return (
+                        <VideoCard
+                          key={key}
+                          from='favorite'
+                          id={id}
+                          source={source}
+                          title={favorite.title}
+                          poster={favorite.cover}
+                          year={favorite.year}
+                          episodes={favorite.total_episodes}
+                          source_name={favorite.source_name}
+                          query={favorite.search_title}
+                          currentEpisode={record?.index}
+                          statusLabel={status?.label}
+                          description={status?.detail}
+                          completed={status?.completed}
+                          type={favorite.total_episodes > 1 ? 'tv' : ''}
+                        />
+                      );
+                    })}
               </div>
+              {!favoritesLoading && !favoriteError && !favoriteItems.length && (
+                <p className='py-8 text-center text-gray-500 dark:text-gray-400'>
+                  暂无收藏内容
+                </p>
+              )}
             </section>
           ) : (
-            // 首页视图
             <>
-              {/* 继续观看 */}
               <ContinueWatching />
-
-              {/* 热门电影 */}
-              <section className='mb-8'>
-                <div className='mb-4 flex items-center justify-between'>
-                  <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
-                    热门电影
-                  </h2>
-                  <Link
-                    href='/douban?type=movie'
-                    className='flex items-center text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
-                  >
-                    查看更多
-                    <ChevronRight className='w-4 h-4 ml-1' />
-                  </Link>
-                </div>
-                <ScrollableRow>
-                  {loading
-                    ? // 加载状态显示灰色占位数据
-                      Array.from({ length: 8 }).map((_, index) => (
-                        <div
-                          key={index}
-                          className='min-w-[96px] w-24 sm:min-w-[180px] sm:w-44'
-                        >
-                          <div className='relative aspect-[2/3] w-full overflow-hidden rounded-lg bg-gray-200 animate-pulse dark:bg-gray-800'>
-                            <div className='absolute inset-0 bg-gray-300 dark:bg-gray-700'></div>
-                          </div>
-                          <div className='mt-2 h-4 bg-gray-200 rounded animate-pulse dark:bg-gray-800'></div>
-                        </div>
-                      ))
-                    : // 显示真实数据
-                      hotMovies.map((movie, index) => (
-                        <div
-                          key={index}
-                          className='min-w-[96px] w-24 sm:min-w-[180px] sm:w-44'
-                        >
-                          <VideoCard
-                            from='douban'
-                            title={movie.title}
-                            poster={movie.poster}
-                            douban_id={movie.id}
-                            rate={movie.rate}
-                            year={movie.year}
-                            type='movie'
-                          />
-                        </div>
-                      ))}
-                </ScrollableRow>
-              </section>
-
-              {/* 热门剧集 */}
-              <section className='mb-8'>
-                <div className='mb-4 flex items-center justify-between'>
-                  <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
-                    热门剧集
-                  </h2>
-                  <Link
-                    href='/douban?type=tv'
-                    className='flex items-center text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
-                  >
-                    查看更多
-                    <ChevronRight className='w-4 h-4 ml-1' />
-                  </Link>
-                </div>
-                <ScrollableRow>
-                  {loading
-                    ? // 加载状态显示灰色占位数据
-                      Array.from({ length: 8 }).map((_, index) => (
-                        <div
-                          key={index}
-                          className='min-w-[96px] w-24 sm:min-w-[180px] sm:w-44'
-                        >
-                          <div className='relative aspect-[2/3] w-full overflow-hidden rounded-lg bg-gray-200 animate-pulse dark:bg-gray-800'>
-                            <div className='absolute inset-0 bg-gray-300 dark:bg-gray-700'></div>
-                          </div>
-                          <div className='mt-2 h-4 bg-gray-200 rounded animate-pulse dark:bg-gray-800'></div>
-                        </div>
-                      ))
-                    : // 显示真实数据
-                      hotTvShows.map((show, index) => (
-                        <div
-                          key={index}
-                          className='min-w-[96px] w-24 sm:min-w-[180px] sm:w-44'
-                        >
-                          <VideoCard
-                            from='douban'
-                            title={show.title}
-                            poster={show.poster}
-                            douban_id={show.id}
-                            rate={show.rate}
-                            year={show.year}
-                          />
-                        </div>
-                      ))}
-                </ScrollableRow>
-              </section>
+              <CatalogSection kind='movie' title='热门电影' />
+              <CatalogSection kind='tv' title='热门剧集' />
             </>
           )}
         </div>
       </div>
       {announcement && showAnnouncement && (
-        <div
-          className={`fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm dark:bg-black/70 p-4 transition-opacity duration-300 ${
-            showAnnouncement ? '' : 'opacity-0 pointer-events-none'
-          }`}
-        >
-          <div className='w-full max-w-md rounded-xl bg-white p-6 shadow-xl dark:bg-gray-900 transform transition-all duration-300 hover:shadow-2xl'>
-            <div className='flex justify-between items-start mb-4'>
-              <h3 className='text-2xl font-bold tracking-tight text-gray-800 dark:text-white border-b border-green-500 pb-1'>
+        <div className='fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4'>
+          <div
+            ref={announcementRef}
+            role='dialog'
+            aria-modal='true'
+            aria-labelledby='home-announcement-title'
+            className='w-full max-w-md rounded-xl bg-white p-6 shadow-xl dark:bg-gray-900'
+          >
+            <div className='mb-4 flex items-center justify-between'>
+              <h2
+                id='home-announcement-title'
+                className='text-xl font-semibold'
+              >
                 提示
-              </h3>
+              </h2>
               <button
-                onClick={() => handleCloseAnnouncement(announcement)}
-                className='text-gray-400 hover:text-gray-500 dark:text-gray-500 dark:hover:text-white transition-colors'
-                aria-label='关闭'
-              ></button>
+                type='button'
+                onClick={closeAnnouncement}
+                aria-label='关闭公告'
+                className='rounded-lg p-2 focus-visible:ring-2 focus-visible:ring-green-500'
+              >
+                <X aria-hidden='true' size={20} />
+              </button>
             </div>
-            <div className='mb-6'>
-              <div className='relative overflow-hidden rounded-lg mb-4 bg-green-50 dark:bg-green-900/20'>
-                <div className='absolute inset-y-0 left-0 w-1.5 bg-green-500 dark:bg-green-400'></div>
-                <p className='ml-4 text-gray-600 dark:text-gray-300 leading-relaxed'>
-                  {announcement}
-                </p>
-              </div>
-            </div>
+            <p className='mb-6 whitespace-pre-line leading-relaxed text-gray-700 dark:text-gray-300'>
+              {announcement}
+            </p>
             <button
-              onClick={() => handleCloseAnnouncement(announcement)}
-              className='w-full rounded-lg bg-gradient-to-r from-green-600 to-green-700 px-4 py-3 text-white font-medium shadow-md hover:shadow-lg hover:from-green-700 hover:to-green-800 dark:from-green-600 dark:to-green-700 dark:hover:from-green-700 dark:hover:to-green-800 transition-all duration-300 transform hover:-translate-y-0.5'
+              type='button'
+              onClick={closeAnnouncement}
+              className='w-full rounded-lg bg-green-700 px-4 py-3 font-medium text-white focus-visible:ring-2 focus-visible:ring-green-500'
             >
               我知道了
             </button>

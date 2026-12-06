@@ -73,6 +73,32 @@ export function parsePlayRecordWrite(value: unknown): {
     input.episode_identity_version !== 1
   )
     return null;
+  for (const key of ['completed', 'hidden_from_continue']) {
+    if (input[key] !== undefined && typeof input[key] !== 'boolean')
+      return null;
+  }
+  if (
+    input.completed_at !== undefined &&
+    (!Number.isFinite(input.completed_at) || Number(input.completed_at) < 0)
+  )
+    return null;
+  if (
+    input.completed_episodes !== undefined &&
+    (!Number.isSafeInteger(input.completed_episodes) ||
+      Number(input.completed_episodes) < 1)
+  )
+    return null;
+  if (
+    input.completion_source !== undefined &&
+    input.completion_source !== 'ended' &&
+    input.completion_source !== 'manual'
+  )
+    return null;
+  if (
+    input.douban_id !== undefined &&
+    (!Number.isSafeInteger(input.douban_id) || Number(input.douban_id) < 0)
+  )
+    return null;
   // Whitelist stored fields: private sync metadata always belongs to the server.
   const record: PlayRecord = {
     title: input.title as string,
@@ -96,6 +122,24 @@ export function parsePlayRecordWrite(value: unknown): {
       : {}),
     ...(input.play_source !== undefined
       ? { play_source: input.play_source as string }
+      : {}),
+    ...(typeof input.completed === 'boolean'
+      ? { completed: input.completed }
+      : {}),
+    ...(input.completed === true && input.completed_at !== undefined
+      ? { completed_at: Number(input.completed_at) }
+      : {}),
+    ...(input.completed === true && input.completed_episodes !== undefined
+      ? { completed_episodes: Number(input.completed_episodes) }
+      : {}),
+    ...(input.completed === true && input.completion_source !== undefined
+      ? { completion_source: input.completion_source as 'ended' | 'manual' }
+      : {}),
+    ...(typeof input.hidden_from_continue === 'boolean'
+      ? { hidden_from_continue: input.hidden_from_continue }
+      : {}),
+    ...(Number(input.douban_id) > 0
+      ? { douban_id: Number(input.douban_id) }
       : {}),
   };
   return {

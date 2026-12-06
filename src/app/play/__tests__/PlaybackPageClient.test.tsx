@@ -47,12 +47,17 @@ jest.mock('@/lib/db.client', () => ({
   deleteFavorite: jest.fn(async () => undefined),
   subscribeToDataUpdates: jest.fn(() => () => undefined),
 }));
-jest.mock('@/lib/player/preferences', () => ({
-  usePlaybackPreferences: () => ({
-    preferences: { mode: 'smooth', diagnostics: false },
-    setPreferences: jest.fn(),
-  }),
-}));
+jest.mock('@/lib/player/preferences', () => {
+  const actual = jest.requireActual('@/lib/player/preferences');
+  const setPreferences = jest.fn();
+  return {
+    ...actual,
+    usePlaybackPreferences: () => ({
+      preferences: actual.DEFAULT_PLAYBACK_PREFERENCES,
+      setPreferences,
+    }),
+  };
+});
 jest.mock('@/lib/player/source-selection', () => ({
   ...jest.requireActual('@/lib/player/source-selection'),
   recordSuccessfulSource: jest.fn(),
@@ -217,6 +222,7 @@ beforeEach(() => {
       playbackRate: 1,
     })),
     setQuality: jest.fn(),
+    setPaused: jest.fn(),
     status: 'loading',
     state: { status: 'loading', ready: false, error: null, engine: 'hls.js' },
     metrics: emptyPlaybackMetrics(),
@@ -245,6 +251,14 @@ beforeEach(() => {
         template: { $player: player },
         loading: { show: true },
         mask: { show: true },
+        controls: { show: true },
+        setting: {
+          find: jest.fn(),
+          check: jest.fn(),
+          add: jest.fn(),
+          update: jest.fn(),
+          remove: jest.fn(),
+        },
         volume: 0.7,
         muted: false,
         get duration() {
@@ -329,6 +343,156 @@ afterEach(async () => {
 });
 
 describe('playback page session integration', () => {
+  it('restores volume, mute and exact regular speed on a new page entry', async () => {
+    const source = film('a');
+    localStorage.setItem(
+      'moontv:playback-preferences:v1',
+      JSON.stringify({ volume: 0.2, muted: true, rate: 1.25 })
+    );
+    details.set('a', source);
+    enter(source, 1);
+    render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    expect(mockArt.mock.calls[0][0].volume).toBe(0.2);
+    expect(mockArt.mock.results[0].value.muted).toBe(true);
+    expect(attachments[0].options.playbackRate).toBe(1.25);
+  });
+
+  it('clears the spinner and marks the current source failed at a terminal failure', async () => {
+    const source = film('a');
+    details.set('a', source);
+    enter(source, 1);
+    const view = render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    const art = mockArt.mock.results[0].value;
+    playback.status = 'failed';
+    playback.state = { ...playback.state, status: 'failed', error: '测试失败' };
+    view.rerender(<PlaybackPageClient />);
+    expect(art.loading.show).toBe(false);
+    expect(
+      mockSelector.mock.calls[mockSelector.mock.calls.length - 1][0]
+        .currentState
+    ).toBe('failed');
+  });
+
+  it('exits webpage fullscreen with Escape and leaves browser navigation shortcuts untouched', async () => {
+    const source = film('a');
+    details.set('a', source);
+    enter(source, 1);
+    render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    const art = mockArt.mock.results[0].value;
+    art.fullscreenWeb = true;
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    expect(art.fullscreenWeb).toBe(false);
+    const navigation = new KeyboardEvent('keydown', {
+      key: 'ArrowLeft',
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    art.template.$player.dispatchEvent(navigation);
+    expect(navigation.defaultPrevented).toBe(false);
+    expect(attachments).toHaveLength(1);
+  });
+
+  it('cancels the end countdown when the viewer seeks back without playing', async () => {
+    const source = film('a');
+    details.set('a', source);
+    enter(source, 1);
+    const view = render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    await ready(attachments[0], 1200);
+    const art = mockArt.mock.results[0].value;
+    const ended = art.on.mock.calls.find(
+      ([event]: [string]) => event === 'video:ended'
+    )[1];
+    const seeking = art.on.mock.calls.find(
+      ([event]: [string]) => event === 'video:seeking'
+    )[1];
+    jest.useFakeTimers();
+    try {
+      playback.status = 'ended';
+      act(() => {
+        ended();
+        view.rerender(<PlaybackPageClient />);
+      });
+      expect(
+        screen.getByRole('button', { name: '取消连播' })
+      ).toBeInTheDocument();
+      act(() => {
+        art.video.currentTime = 100;
+        seeking();
+      });
+      act(() => jest.advanceTimersByTime(6000));
+      expect(attachments).toHaveLength(1);
+      expect(
+        screen.queryByRole('button', { name: '取消连播' })
+      ).not.toBeInTheDocument();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('continues by the real episode identity after a source reorders its list', async () => {
+    const source = { ...film('a'), episode_titles: ['EP03', '第1集', '第2集'] };
+    details.set('a', source);
+    mockRecords.mockResolvedValue({
+      [generateStorageKey(source.source, source.id)]: record(source, 2, 100),
+    });
+    enter(source);
+    const view = render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    expect(attachments[0].url).toBe(source.episodes[2]);
+    await ready(attachments[0], 1200);
+    const art = mockArt.mock.results[0].value;
+    playback.status = 'ended';
+    act(() => {
+      art.on.mock.calls.find(
+        ([event]: [string]) => event === 'video:ended'
+      )[1]();
+      view.rerender(<PlaybackPageClient />);
+    });
+    expect(screen.getByText('本集已结束，下一集：EP03')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '立即播放下一集' }));
+    await waitFor(() => expect(attachments).toHaveLength(2));
+    expect(attachments[1].url).toBe(source.episodes[0]);
+  });
+
+  it('marks completion only on the real final episode ended event', async () => {
+    const source = { ...film('a'), episode_titles: ['EP03', '第1集', '第2集'] };
+    details.set('a', source);
+    mockRecords.mockResolvedValue({
+      [generateStorageKey(source.source, source.id)]: record(source, 3, 100),
+    });
+    enter(source);
+    const view = render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    await ready(attachments[0], 1200);
+    expect(mockSave.mock.calls.some((call) => call[2].completed === true)).toBe(
+      false
+    );
+    const art = mockArt.mock.results[0].value;
+    playback.status = 'ended';
+    act(() => {
+      art.on.mock.calls.find(
+        ([event]: [string]) => event === 'video:ended'
+      )[1]();
+      view.rerender(<PlaybackPageClient />);
+    });
+    expect(
+      mockSave.mock.calls.some(
+        (call) =>
+          call[2].completed === true &&
+          call[2].completed_episodes === 3 &&
+          call[2].completion_source === 'ended'
+      )
+    ).toBe(true);
+    expect(
+      screen.queryByRole('button', { name: '立即播放下一集' })
+    ).not.toBeInTheDocument();
+  });
+
   it('attaches the requested third episode before background search finishes and refuses a source missing that episode', async () => {
     const original = film('a');
     const missing = film('short', 2);
@@ -581,7 +745,7 @@ describe('playback page session integration', () => {
       expect(attachments).toHaveLength(0);
       expect(mockSave).not.toHaveBeenCalled();
       expect(
-        screen.getByRole('button', { name: '从本集开头播放' })
+        screen.getByRole('button', { name: /从.*开头播放/ })
       ).toBeInTheDocument();
       await act(async () =>
         late.resolve({ status: 'found', record: record(original, 3, 125) })
@@ -608,7 +772,7 @@ describe('playback page session integration', () => {
         render(<PlaybackPageClient />);
         await screen.findByText('正在读取观看记录，确认续播位置…');
         act(() => jest.advanceTimersByTime(1600));
-        fireEvent.click(screen.getByRole('button', { name: '从本集开头播放' }));
+        fireEvent.click(screen.getByRole('button', { name: /从.*开头播放/ }));
         await waitFor(() => expect(attachments).toHaveLength(1));
         expect(attachments[0].options.startTime).toBe(0);
         await ready(attachments[0], 0);
@@ -674,9 +838,9 @@ describe('playback page session integration', () => {
       });
       enter(original);
       render(<PlaybackPageClient />);
-      await screen.findByText('服务器记录：第3集 · 3:20');
+      await screen.findByText('服务器记录：第3集 · 3:20', { exact: false });
       expect(
-        screen.getByText('本机未同步记录：第2集 · 1:40')
+        screen.getByText('本机未同步记录：第2集 · 1:40', { exact: false })
       ).toBeInTheDocument();
       expect(attachments).toHaveLength(0);
       expect(mockSave).not.toHaveBeenCalled();

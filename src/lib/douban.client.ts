@@ -1,6 +1,7 @@
-import { DoubanItem, DoubanResult } from './types';
+import { fetchTextWithTimeout, throwIfAborted } from './request-control';
+import type { DoubanItem, DoubanResult } from './types';
 
-interface DoubanCategoriesParams {
+export interface DoubanCategoriesParams {
   kind: 'tv' | 'movie';
   category: string;
   type: string;
@@ -9,184 +10,141 @@ interface DoubanCategoriesParams {
 }
 
 interface DoubanCategoryApiResponse {
-  total: number;
   items: Array<{
     id: string;
     title: string;
     card_subtitle: string;
-    pic: {
-      large: string;
-      normal: string;
-    };
-    rating: {
-      value: number;
-    };
+    pic: { large: string; normal: string };
+    rating: { value: number };
   }>;
 }
 
-/**
- * 带超时的 fetch 请求
- */
-async function fetchWithTimeout(
-  url: string,
-  options: RequestInit = {}
-): Promise<Response> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10000); // 10秒超时
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+export const DOUBAN_REQUEST_TIMEOUT_MS = 10000;
 
-  // 检查是否使用代理
-  const proxyUrl = getDoubanProxyUrl();
-  const finalUrl = proxyUrl ? `${proxyUrl}${encodeURIComponent(url)}` : url;
+async function readJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+  // The shared helper cancels the real transport and covers reading the body.
+  const text = await fetchTextWithTimeout(
+    url,
+    { Accept: 'application/json, text/plain, */*' },
+    signal,
+    DOUBAN_REQUEST_TIMEOUT_MS
+  );
+  throwIfAborted(signal);
+  return JSON.parse(text) as T;
+}
 
-  const fetchOptions: RequestInit = {
-    ...options,
-    signal: controller.signal,
-    headers: {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
-      Referer: 'https://movie.douban.com/',
-      Accept: 'application/json, text/plain, */*',
-      ...options.headers,
-    },
-  };
-
+/** A blocked preference store falls back to the same-origin API. */
+export function getDoubanProxyUrl(): string | null {
+  if (typeof window === 'undefined') return null;
   try {
-    const response = await fetch(finalUrl, fetchOptions);
-    clearTimeout(timeoutId);
-    return response;
-  } catch (error) {
-    clearTimeout(timeoutId);
-    throw error;
+    return localStorage.getItem('doubanProxyUrl')?.trim() || null;
+  } catch {
+    return null;
   }
 }
 
-/**
- * 获取豆瓣代理 URL 设置
- */
-export function getDoubanProxyUrl(): string | null {
-  if (typeof window === 'undefined') return null;
-
-  const doubanProxyUrl = localStorage.getItem('doubanProxyUrl');
-  return doubanProxyUrl && doubanProxyUrl.trim() ? doubanProxyUrl.trim() : null;
-}
-
-/**
- * 检查是否应该使用客户端获取豆瓣数据
- */
 export function shouldUseDoubanClient(): boolean {
   return getDoubanProxyUrl() !== null;
 }
 
-/**
- * 浏览器端豆瓣分类数据获取函数
- */
-export async function fetchDoubanCategories(
-  params: DoubanCategoriesParams
-): Promise<DoubanResult> {
+function requestParams(params: DoubanCategoriesParams): URLSearchParams {
   const { kind, category, type, pageLimit = 20, pageStart = 0 } = params;
-
-  // 验证参数
   if (!['tv', 'movie'].includes(kind)) {
     throw new Error('kind 参数必须是 tv 或 movie');
   }
-
   if (!category || !type) {
     throw new Error('category 和 type 参数不能为空');
   }
-
-  if (pageLimit < 1 || pageLimit > 100) {
+  if (!Number.isInteger(pageLimit) || pageLimit < 1 || pageLimit > 100) {
     throw new Error('pageLimit 必须在 1-100 之间');
   }
-
-  if (pageStart < 0) {
+  if (!Number.isInteger(pageStart) || pageStart < 0) {
     throw new Error('pageStart 不能小于 0');
   }
-
-  const target = `https://m.douban.com/rexxar/api/v2/subject/recent_hot/${kind}?start=${pageStart}&limit=${pageLimit}&category=${category}&type=${type}`;
-
-  try {
-    const response = await fetchWithTimeout(target);
-
-    if (!response.ok) {
-      throw new Error(`HTTP error! Status: ${response.status}`);
-    }
-
-    const doubanData: DoubanCategoryApiResponse = await response.json();
-
-    // 转换数据格式
-    const list: DoubanItem[] = doubanData.items.map((item) => ({
-      id: item.id,
-      title: item.title,
-      poster: item.pic?.normal || item.pic?.large || '',
-      rate: item.rating?.value ? item.rating.value.toFixed(1) : '',
-      year: item.card_subtitle?.match(/(\d{4})/)?.[1] || '',
-    }));
-
-    return {
-      code: 200,
-      message: '获取成功',
-      list: list,
-    };
-  } catch (error) {
-    throw new Error(`获取豆瓣分类数据失败: ${(error as Error).message}`);
-  }
+  return new URLSearchParams({
+    kind,
+    category,
+    type,
+    limit: String(pageLimit),
+    start: String(pageStart),
+  });
 }
 
-/**
- * 统一的豆瓣分类数据获取函数，根据代理设置选择使用服务端 API 或客户端代理获取
- */
-export async function getDoubanCategories(
-  params: DoubanCategoriesParams
+/** Browser proxy mode retains the configured proxy URL and supports cancellation. */
+export async function fetchDoubanCategories(
+  params: DoubanCategoriesParams,
+  signal?: AbortSignal
 ): Promise<DoubanResult> {
-  // 生成缓存键
-  const cacheKey = `douban_categories_${JSON.stringify(params)}`;
+  throwIfAborted(signal);
+  const query = requestParams(params);
+  query.delete('kind');
+  const target = `https://m.douban.com/rexxar/api/v2/subject/recent_hot/${params.kind}?${query}`;
+  const proxy = getDoubanProxyUrl();
+  const data = await readJson<DoubanCategoryApiResponse>(
+    proxy ? `${proxy}${encodeURIComponent(target)}` : target,
+    signal
+  );
+  if (!Array.isArray(data.items)) {
+    throw new Error('豆瓣暂未返回有效内容，请稍后重试');
+  }
+  const list: DoubanItem[] = data.items.map((item) => ({
+    id: item.id,
+    title: item.title,
+    poster: item.pic?.normal || item.pic?.large || '',
+    rate: item.rating?.value ? item.rating.value.toFixed(1) : '',
+    year: item.card_subtitle?.match(/(\d{4})/)?.[1] || '',
+  }));
+  return { code: 200, message: '获取成功', list };
+}
 
-  // 尝试从 localStorage 获取缓存
+/** Cached metadata; the optional signal is excluded from the cache identity. */
+export async function getDoubanCategories(
+  params: DoubanCategoriesParams,
+  signal?: AbortSignal
+): Promise<DoubanResult> {
+  throwIfAborted(signal);
+  const query = requestParams(params);
+  const cacheKey = `douban_categories_${JSON.stringify(params)}`;
   if (typeof window !== 'undefined') {
-    const cached = localStorage.getItem(cacheKey);
-    if (cached) {
-      try {
+    try {
+      const cached = localStorage.getItem(cacheKey);
+      if (cached) {
         const parsed = JSON.parse(cached);
-        // 检查缓存是否过期（缓存时间设置为24小时）
-        if (Date.now() - parsed.timestamp < 24 * 60 * 60 * 1000) {
+        if (
+          Number.isFinite(parsed.timestamp) &&
+          Date.now() - parsed.timestamp >= 0 &&
+          Date.now() - parsed.timestamp < CACHE_TTL_MS &&
+          parsed.data?.code === 200 &&
+          Array.isArray(parsed.data.list)
+        ) {
+          throwIfAborted(signal);
           return parsed.data;
-        } else {
-          // 缓存过期，移除缓存项
-          localStorage.removeItem(cacheKey);
         }
-      } catch (e) {
-        // 解析缓存失败，忽略缓存
         localStorage.removeItem(cacheKey);
       }
+    } catch {
+      // Corrupt, blocked or full storage must not turn a valid request into an error.
     }
   }
 
-  let result: DoubanResult;
-  if (shouldUseDoubanClient()) {
-    // 使用客户端代理获取（当设置了代理 URL 时）
-    result = await fetchDoubanCategories(params);
-  } else {
-    // 使用服务端 API（当没有设置代理 URL 时）
-    const { kind, category, type, pageLimit = 20, pageStart = 0 } = params;
-    const response = await fetch(
-      `/api/douban/categories?kind=${kind}&category=${category}&type=${type}&limit=${pageLimit}&start=${pageStart}`
-    );
-
-    if (!response.ok) {
-      throw new Error('获取豆瓣分类数据失败');
-    }
-
-    result = await response.json();
+  const result = shouldUseDoubanClient()
+    ? await fetchDoubanCategories(params, signal)
+    : await readJson<DoubanResult>(`/api/douban/categories?${query}`, signal);
+  throwIfAborted(signal);
+  if (result.code !== 200 || !Array.isArray(result.list)) {
+    throw new Error(result.message || '暂时无法获取内容，请稍后重试');
   }
 
-  // 将结果存入缓存
   if (typeof window !== 'undefined') {
-    const cacheData = {
-      timestamp: Date.now(),
-      data: result
-    };
-    localStorage.setItem(cacheKey, JSON.stringify(cacheData));
+    try {
+      localStorage.setItem(
+        cacheKey,
+        JSON.stringify({ timestamp: Date.now(), data: result })
+      );
+    } catch {
+      // The successfully received list remains usable without persistent caching.
+    }
   }
-
   return result;
 }

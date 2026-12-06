@@ -4,6 +4,9 @@ import type { PlayRecord, SearchResult } from '@/lib/types';
 
 import {
   episodeIdentityKey,
+  getEpisodeLabel,
+  getEpisodeNavigation,
+  getEpisodeOrder,
   getEpisodeUrl,
   recordSuccessfulSource,
   resolveEpisodeIndex,
@@ -219,5 +222,68 @@ describe('source selection without background probes', () => {
         { ...detail, play_source: 'cut-b' }
       ).reason
     ).toBe('version');
+  });
+
+  it('shows real episode labels and navigates unique numeric episodes in natural order without mutating the source', () => {
+    const detail = {
+      episodes: ['third', 'first', 'second'],
+      episode_titles: ['EP03', '第1集', '第 02 集'],
+    };
+    expect(getEpisodeLabel(detail, 0)).toBe('EP03');
+    expect(getEpisodeOrder(detail)).toEqual([1, 2, 0]);
+    expect(getEpisodeNavigation(detail, 2)).toMatchObject({
+      previousIndex: 1,
+      previousLabel: '第1集',
+      nextIndex: 0,
+      nextLabel: 'EP03',
+      order: 'numbered',
+      hasMissingAdjacent: false,
+    });
+    expect(getEpisodeNavigation(detail, 0).nextIndex).toBeNull();
+    expect(getEpisodeNavigation(detail, 1).previousIndex).toBeNull();
+    expect(detail.episodes).toEqual(['third', 'first', 'second']);
+  });
+
+  it('does not jump across a missing numeric episode or an empty media address', () => {
+    const detail = {
+      episodes: ['fourth', 'first', 'second'],
+      episode_titles: ['第4集', '第1集', '第2集'],
+    };
+    expect(getEpisodeNavigation(detail, 2)).toMatchObject({
+      nextIndex: null,
+      nextLabel: null,
+      missingNext: true,
+      hasMissingAdjacent: true,
+    });
+    expect(getEpisodeNavigation(detail, 0)).toMatchObject({
+      nextIndex: null,
+      missingNext: false,
+      missingPrevious: true,
+    });
+    expect(
+      getEpisodeNavigation(
+        { episodes: ['one', ''], episode_titles: ['第1集', '第2集'] },
+        0
+      )
+    ).toMatchObject({ nextIndex: null, missingNext: true });
+    expect(getEpisodeNavigation(detail, -1).nextIndex).toBeNull();
+  });
+
+  it('keeps source order for ambiguous, mixed, dated and unlabeled lists', () => {
+    for (const labels of [
+      ['第2集', '第1集预告', '第1集'],
+      ['第2集', 'EP02', '第1集'],
+      ['20261205', '20261201', '20261203'],
+      ['第2集', '', '第1集'],
+      undefined,
+    ]) {
+      const detail = { episodes: ['a', 'b', 'c'], episode_titles: labels };
+      expect(getEpisodeOrder(detail)).toEqual([0, 1, 2]);
+      expect(getEpisodeNavigation(detail, 0)).toMatchObject({
+        order: 'source',
+        nextIndex: 1,
+        nextLabel: labels?.[1] || '第 2 集',
+      });
+    }
   });
 });

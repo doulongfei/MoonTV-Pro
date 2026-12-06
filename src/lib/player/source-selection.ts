@@ -4,7 +4,7 @@ const SUCCESS_STORAGE_KEY = 'moontv:successful-sources:v1';
 export const SOURCE_SUCCESS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_SUCCESS_RECORDS = 100;
 
-type EpisodeSource = Pick<SearchResult, 'episodes'> & {
+export type EpisodeSource = Pick<SearchResult, 'episodes'> & {
   episode_titles?: string[];
 };
 
@@ -61,6 +61,97 @@ export function episodeIdentityKey(value: string | undefined): string | null {
     title.match(/^(?:第)?0*(\d+)(?:集|话|期)?$/) ||
     title.match(/^(?:ep|episode)[._-]*0*(\d+)$/);
   return episode ? `episode:${Number(episode[1])}` : title;
+}
+
+/** 显示真实集名；没有集名时才使用来源中的位置。索引始终从 0 开始。 */
+export function getEpisodeLabel(source: EpisodeSource, index: number): string {
+  return source.episode_titles?.[index]?.trim() || `第 ${index + 1} 集`;
+}
+
+function numberedEpisodes(source: EpisodeSource): number[] | null {
+  if (!source.episodes.length) return null;
+  const numbers = source.episodes.map((_url, index) => {
+    const raw = source.episode_titles?.[index]?.normalize('NFKC').trim();
+    // 日期、预告、上下篇、语言和混合标签没有可推断的连续集号。
+    if (!raw || /^\d{8}$/.test(raw.replace(/\s+/g, ''))) return null;
+    const key = episodeIdentityKey(raw);
+    if (!key?.startsWith('episode:')) return null;
+    const number = Number(key.slice('episode:'.length));
+    return Number.isSafeInteger(number) && number > 0 ? number : null;
+  });
+  if (numbers.some((number) => number === null)) return null;
+  const confirmed = numbers as number[];
+  return new Set(confirmed).size === confirmed.length ? confirmed : null;
+}
+
+/** 仅在全部集名都是唯一明确集号时自然排序；否则保持来源顺序。 */
+export function getEpisodeOrder(source: EpisodeSource): number[] {
+  const indices = source.episodes.map((_url, index) => index);
+  const numbers = numberedEpisodes(source);
+  return numbers
+    ? indices.sort((left, right) => numbers[left] - numbers[right])
+    : indices;
+}
+
+export interface EpisodeNavigation {
+  previousIndex: number | null;
+  nextIndex: number | null;
+  previousLabel: string | null;
+  nextLabel: string | null;
+  order: 'numbered' | 'source';
+  missingPrevious: boolean;
+  missingNext: boolean;
+  hasMissingAdjacent: boolean;
+}
+
+/** 连播不跳过缺集、不循环到第一集；非标准标签仅沿明确的来源顺序移动。 */
+export function getEpisodeNavigation(
+  source: EpisodeSource,
+  index: number
+): EpisodeNavigation {
+  const numbers = numberedEpisodes(source);
+  const result: EpisodeNavigation = {
+    previousIndex: null,
+    nextIndex: null,
+    previousLabel: null,
+    nextLabel: null,
+    order: numbers ? 'numbered' : 'source',
+    missingPrevious: false,
+    missingNext: false,
+    hasMissingAdjacent: false,
+  };
+  if (!Number.isInteger(index) || index < 0 || index >= source.episodes.length)
+    return result;
+
+  const adjacent = (direction: -1 | 1) => {
+    const candidate = numbers
+      ? numbers.indexOf(numbers[index] + direction)
+      : index + direction;
+    const inside = candidate >= 0 && candidate < source.episodes.length;
+    const available = inside && Boolean(getEpisodeUrl(source, candidate + 1));
+    const beyond = numbers
+      ? numbers.some((number) =>
+          direction === 1 ? number > numbers[index] : number < numbers[index]
+        )
+      : inside;
+    return {
+      index: available ? candidate : null,
+      missing: !available && beyond,
+    };
+  };
+  const previous = adjacent(-1);
+  const next = adjacent(1);
+  return {
+    ...result,
+    previousIndex: previous.index,
+    nextIndex: next.index,
+    previousLabel:
+      previous.index === null ? null : getEpisodeLabel(source, previous.index),
+    nextLabel: next.index === null ? null : getEpisodeLabel(source, next.index),
+    missingPrevious: previous.missing,
+    missingNext: next.missing,
+    hasMissingAdjacent: previous.missing || next.missing,
+  };
 }
 
 export function resolveEpisodeMatch(

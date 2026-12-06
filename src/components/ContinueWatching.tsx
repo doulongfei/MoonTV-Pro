@@ -1,14 +1,22 @@
-/* eslint-disable no-console */
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
-import type { PlayRecord } from '@/lib/db.client';
 import {
-  clearAllPlayRecords,
+  groupWatchRecords,
+  splitRecordKey,
+  WatchGroup,
+  watchStatus,
+} from '@/lib/continue-watching';
+import {
   getAllPlayRecords,
+  getPlayRecordsSnapshot,
+  PlayRecordPresentationUndo,
   subscribeToDataUpdates,
+  undoPlayRecordPresentation,
+  updatePlayRecordPresentation,
 } from '@/lib/db.client';
+import type { PlayRecord } from '@/lib/types';
 
 import ScrollableRow from '@/components/ScrollableRow';
 import VideoCard from '@/components/VideoCard';
@@ -18,113 +26,202 @@ interface ContinueWatchingProps {
 }
 
 export default function ContinueWatching({ className }: ContinueWatchingProps) {
-  const [playRecords, setPlayRecords] = useState<
-    (PlayRecord & { key: string })[]
-  >([]);
+  const [records, setRecords] = useState<Record<string, PlayRecord>>({});
   const [loading, setLoading] = useState(true);
-
-  // 处理播放记录数据更新的函数
-  const updatePlayRecords = (allRecords: Record<string, PlayRecord>) => {
-    // 将记录转换为数组并根据 save_time 由近到远排序
-    const recordsArray = Object.entries(allRecords).map(([key, record]) => ({
-      ...record,
-      key,
-    }));
-
-    // 按 save_time 降序排序（最新的在前面）
-    const sortedRecords = recordsArray.sort(
-      (a, b) => b.save_time - a.save_time
-    );
-
-    setPlayRecords(sortedRecords);
-  };
+  const [loadError, setLoadError] = useState('');
+  const [revision, setRevision] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const [undo, setUndo] = useState<PlayRecordPresentationUndo[]>([]);
+  const [message, setMessage] = useState('');
+  const groups = useMemo(() => groupWatchRecords(records), [records]);
 
   useEffect(() => {
-    const fetchPlayRecords = async () => {
-      try {
-        setLoading(true);
-
-        // 从缓存或API获取所有播放记录
-        const allRecords = await getAllPlayRecords();
-        updatePlayRecords(allRecords);
-      } catch (error) {
-        console.error('获取播放记录失败:', error);
-        setPlayRecords([]);
-      } finally {
+    let active = true;
+    let version = 0;
+    setLoadError('');
+    setLoading(true);
+    try {
+      const cached = getPlayRecordsSnapshot();
+      if (cached) {
+        setRecords(cached);
         setLoading(false);
       }
-    };
-
-    fetchPlayRecords();
-
-    // 监听播放记录更新事件
-    const unsubscribe = subscribeToDataUpdates(
+    } catch {
+      /* The fresh read below exposes a useful error. */
+    }
+    const unsubscribe = subscribeToDataUpdates<Record<string, PlayRecord>>(
       'playRecordsUpdated',
-      (newRecords: Record<string, PlayRecord>) => {
-        updatePlayRecords(newRecords);
+      (value) => {
+        ++version;
+        if (active) {
+          setRecords(value);
+          setLoading(false);
+        }
       }
     );
+    const startedVersion = version;
+    void getAllPlayRecords({ fresh: true, strict: true })
+      .then((value) => {
+        if (active && version === startedVersion) setRecords(value);
+      })
+      .catch((error) => {
+        if (active)
+          setLoadError(
+            error instanceof Error ? error.message : '观看记录暂时无法读取'
+          );
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [revision]);
 
-    return unsubscribe;
-  }, []);
-
-  // 如果没有播放记录，则不渲染组件
-  if (!loading && playRecords.length === 0) {
-    return null;
-  }
-
-  // 计算播放进度百分比
-  const getProgress = (record: PlayRecord) => {
-    if (record.total_time === 0) return 0;
-    return (record.play_time / record.total_time) * 100;
+  const changeGroup = async (
+    group: WatchGroup,
+    change: { completed?: boolean; hidden_from_continue?: boolean }
+  ) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setMessage('');
+    try {
+      const results = await Promise.allSettled(
+        group.entries.map(({ key }) =>
+          updatePlayRecordPresentation(key, change)
+        )
+      );
+      const changed = results.flatMap((result) =>
+        result.status === 'fulfilled' ? [result.value] : []
+      );
+      setUndo(changed);
+      const failures = results.length - changed.length;
+      if (!changed.length) {
+        const rejected = results.find(
+          (result): result is PromiseRejectedResult =>
+            result.status === 'rejected'
+        );
+        throw new Error(
+          rejected?.reason instanceof Error
+            ? rejected.reason.message
+            : '状态更新失败，请重试'
+        );
+      }
+      setMessage(
+        `${
+          change.hidden_from_continue
+            ? '已移出继续观看，各线路进度仍保留。'
+            : change.completed
+            ? '已标记看完现有集数，可随时更正。'
+            : '已改为继续观看。'
+        }${failures ? ` ${failures} 条线路未能更新，请重试。` : ''}`
+      );
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
   };
 
-  // 从 key 中解析 source 和 id
-  const parseKey = (key: string) => {
-    const [source, id] = key.split('+');
-    return { source, id };
+  const undoLast = async () => {
+    if (busyRef.current || !undo.length) return;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const results = await Promise.allSettled(
+        undo.map(undoPlayRecordPresentation)
+      );
+      const failed = undo.filter(
+        (_item, index) => results[index].status === 'rejected'
+      );
+      setUndo(failed);
+      const restored = results.filter(
+        (result) => result.status === 'fulfilled' && result.value
+      ).length;
+      const skipped = results.length - failed.length - restored;
+      setMessage(
+        `${restored ? '已撤销，最新播放进度未改变。' : ''}${
+          skipped ? '记录已有新的状态，未覆盖后续操作。' : ''
+        }${failed.length ? '部分记录暂时无法撤销，请重试。' : ''}`
+      );
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
   };
 
+  if (!loading && !groups.length && !loadError && !message) return null;
   return (
-    <section className={`mb-8 ${className || ''}`}>
-      <div className='mb-4 flex items-center justify-between'>
-        <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
-          继续观看
-        </h2>
-        {!loading && playRecords.length > 0 && (
+    <section aria-label='继续观看' className={`mb-8 ${className || ''}`}>
+      <h2 className='mb-4 text-xl font-bold text-gray-800 dark:text-gray-200'>
+        继续观看
+      </h2>
+      {loadError && (
+        <div
+          role='alert'
+          className='mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200'
+        >
+          {loadError}
+          {groups.length ? '，下方保留本机记录。' : ''}
           <button
-            className='text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
-            onClick={async () => {
-              await clearAllPlayRecords();
-              setPlayRecords([]);
-            }}
+            type='button'
+            onClick={() => setRevision((value) => value + 1)}
+            className='ml-3 rounded px-2 py-1 underline focus-visible:ring-2 focus-visible:ring-green-500'
           >
-            清空
+            重试观看记录
           </button>
-        )}
-      </div>
+        </div>
+      )}
+      {message && (
+        <div
+          role='status'
+          className='mb-3 flex flex-wrap items-center gap-3 rounded-lg bg-gray-100 p-3 text-sm dark:bg-gray-800'
+        >
+          <span>{message}</span>
+          {!!undo.length && (
+            <button
+              type='button'
+              onClick={undoLast}
+              disabled={busy}
+              className='rounded px-2 py-1 font-medium text-green-700 underline focus-visible:ring-2 focus-visible:ring-green-500 dark:text-green-400'
+            >
+              撤销
+            </button>
+          )}
+          <button
+            type='button'
+            onClick={() => {
+              setMessage('');
+              setUndo([]);
+            }}
+            disabled={busy}
+            className='rounded px-2 py-1 underline'
+          >
+            关闭
+          </button>
+        </div>
+      )}
       <ScrollableRow>
-        {loading
-          ? // 加载状态显示灰色占位数据
-            Array.from({ length: 6 }).map((_, index) => (
+        {loading && !groups.length
+          ? Array.from({ length: 6 }, (_, index) => (
               <div
                 key={index}
-                className='min-w-[96px] w-24 sm:min-w-[180px] sm:w-44'
+                aria-label='正在读取观看记录'
+                className='w-28 min-w-[112px] sm:w-44 sm:min-w-[176px]'
               >
-                <div className='relative aspect-[2/3] w-full overflow-hidden rounded-lg bg-gray-200 animate-pulse dark:bg-gray-800'>
-                  <div className='absolute inset-0 bg-gray-300 dark:bg-gray-700'></div>
-                </div>
-                <div className='mt-2 h-4 bg-gray-200 rounded animate-pulse dark:bg-gray-800'></div>
-                <div className='mt-1 h-3 bg-gray-200 rounded animate-pulse dark:bg-gray-800'></div>
+                <div className='aspect-[2/3] animate-pulse rounded-lg bg-gray-200 dark:bg-gray-800' />
               </div>
             ))
-          : // 显示真实数据
-            playRecords.map((record) => {
-              const { source, id } = parseKey(record.key);
+          : groups.map((group) => {
+              const { key, record } = group.current;
+              const [source, id] = splitRecordKey(key);
+              const status = watchStatus(record);
               return (
                 <div
-                  key={record.key}
-                  className='min-w-[96px] w-24 sm:min-w-[180px] sm:w-44'
+                  key={group.key}
+                  className='w-36 min-w-[144px] sm:w-44 sm:min-w-[176px]'
                 >
                   <VideoCard
                     id={id}
@@ -133,15 +230,25 @@ export default function ContinueWatching({ className }: ContinueWatchingProps) {
                     year={record.year}
                     source={source}
                     source_name={record.source_name}
-                    progress={getProgress(record)}
+                    progress={
+                      record.total_time > 0
+                        ? (record.play_time / record.total_time) * 100
+                        : 0
+                    }
                     episodes={record.total_episodes}
                     currentEpisode={record.index}
                     query={record.search_title}
                     from='playrecord'
-                    onDelete={() =>
-                      setPlayRecords((prev) =>
-                        prev.filter((r) => r.key !== record.key)
-                      )
+                    completed={status.completed}
+                    statusLabel={status.label}
+                    description={status.detail}
+                    sourceCount={group.entries.length}
+                    actionsDisabled={busy}
+                    onRemove={() =>
+                      changeGroup(group, { hidden_from_continue: true })
+                    }
+                    onToggleComplete={() =>
+                      changeGroup(group, { completed: !status.completed })
                     }
                     type={record.total_episodes > 1 ? 'tv' : ''}
                   />

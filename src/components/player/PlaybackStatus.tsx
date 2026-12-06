@@ -10,6 +10,11 @@ import type {
 import type { usePlaybackSession } from '@/hooks/usePlaybackSession';
 
 type Session = ReturnType<typeof usePlaybackSession>;
+export type PlaybackNotice = {
+  message: string;
+  kind: 'info' | 'success' | 'error' | 'position' | 'source';
+  action?: { label: string; run: () => void };
+};
 type Props = {
   playback: Session;
   resolving: boolean;
@@ -23,9 +28,10 @@ type Props = {
   diagnostics: boolean;
   playbackRate: number;
   onDiagnosticsChange: (open: boolean) => void;
-  notice: string;
+  notice: PlaybackNotice | string | null;
   onDismissNotice: () => void;
-  onRestart: () => void;
+  onRestart?: () => void;
+  restartLabel?: string;
   sessionKey?: string;
   history?: PlaybackHistoryState;
   onStartWithoutHistory?: () => void;
@@ -69,6 +75,7 @@ export default function PlaybackStatus({
   notice,
   onDismissNotice,
   onRestart,
+  restartLabel = '从本集开头播放',
   sessionKey = '',
   history,
   onStartWithoutHistory,
@@ -87,6 +94,15 @@ export default function PlaybackStatus({
   const [diagnosticText, setDiagnosticText] = useState('');
   const currentSession = useRef(sessionKey);
   currentSession.current = sessionKey;
+  const dismissRef = useRef(onDismissNotice);
+  dismissRef.current = onDismissNotice;
+  const noticeMessage = typeof notice === 'string' ? notice : notice?.message;
+  useEffect(() => {
+    if (!notice || typeof notice === 'string' || notice.kind !== 'success')
+      return;
+    const timer = setTimeout(() => dismissRef.current(), 4500);
+    return () => clearTimeout(timer);
+  }, [notice]);
   useEffect(() => {
     setCopyMessage('');
     setDiagnosticText('');
@@ -152,7 +168,7 @@ export default function PlaybackStatus({
             failed ? 'bg-black/75' : 'bg-black/30'
           }`}
         >
-          <div className='pointer-events-auto max-w-md rounded-xl bg-black/70 p-5 text-center shadow-xl'>
+          <div className='pointer-events-auto max-h-full w-full max-w-md overflow-y-auto overscroll-contain rounded-xl bg-black/70 p-4 text-center shadow-xl sm:p-5'>
             <p
               role='status'
               aria-live='polite'
@@ -222,7 +238,7 @@ export default function PlaybackStatus({
                       className={`${buttonClass} bg-white/15`}
                       onClick={onStartWithoutHistory}
                     >
-                      从本集开头播放
+                      {restartLabel}
                     </button>
                   )}
                 {(history?.status === 'error' ||
@@ -314,18 +330,34 @@ export default function PlaybackStatus({
           </button>
         </div>
       )}
-      {notice && !failed && (
+      {noticeMessage && !failed && !awaitingHistory && (
         <div className='pointer-events-auto absolute left-3 right-3 top-3 rounded-lg bg-black/80 p-3 text-sm md:right-auto md:max-w-lg'>
-          <p role='status'>{notice}</p>
+          <p role='status'>{noticeMessage}</p>
           <div className='mt-2 flex gap-3'>
-            <button type='button' onClick={onRestart} className='underline'>
-              从本集开头播放
-            </button>
-            {onReturn && (
-              <button type='button' onClick={onReturn} className='underline'>
-                返回原线路
+            {typeof notice === 'object' && notice?.action && (
+              <button
+                type='button'
+                onClick={notice.action.run}
+                className='underline'
+              >
+                {notice.action.label}
               </button>
             )}
+            {typeof notice === 'object' &&
+              notice?.kind === 'position' &&
+              onRestart && (
+                <button type='button' onClick={onRestart} className='underline'>
+                  {restartLabel}
+                </button>
+              )}
+            {onReturn &&
+              typeof notice === 'object' &&
+              notice &&
+              ['position', 'source', 'success'].includes(notice.kind) && (
+                <button type='button' onClick={onReturn} className='underline'>
+                  返回原线路
+                </button>
+              )}
             <button
               type='button'
               onClick={onDismissNotice}

@@ -15,21 +15,15 @@
  */
 
 import { getAuthInfoFromBrowserCookie } from './auth';
+import {
+  preserveRecordPresentation,
+  splitRecordKey,
+} from './continue-watching';
+import { FavoriteSync } from './favorite-sync';
 import type { PlayRecordLoadResult } from './play-record-sync';
 import { fetchRecordResponse, PlayRecordSync } from './play-record-sync';
-import type { PlayRecord } from './types';
-export type { PlayRecord } from './types';
-
-// ---- 收藏类型 ----
-export interface Favorite {
-  title: string;
-  source_name: string;
-  year: string;
-  cover: string;
-  total_episodes: number;
-  save_time: number;
-  search_title?: string;
-}
+import type { Favorite, PlayRecord } from './types';
+export type { Favorite, PlayRecord } from './types';
 
 // ---- 缓存数据结构 ----
 interface CacheData<T> {
@@ -179,14 +173,14 @@ class HybridCacheManager {
   /**
    * 获取缓存的收藏
    */
-  getCachedFavorites(): Record<string, Favorite> | null {
-    const username = this.getCurrentUsername();
+  getCachedFavorites(owner?: string): Record<string, Favorite> | null {
+    const username = owner || this.getCurrentUsername();
     if (!username) return null;
 
     const userCache = this.getUserCache(username);
     const cached = userCache.favorites;
 
-    if (cached && this.isCacheValid(cached)) {
+    if (cached && cached.version === CACHE_VERSION) {
       return cached.data;
     }
 
@@ -196,8 +190,8 @@ class HybridCacheManager {
   /**
    * 缓存收藏
    */
-  cacheFavorites(data: Record<string, Favorite>): void {
-    const username = this.getCurrentUsername();
+  cacheFavorites(data: Record<string, Favorite>, owner?: string): void {
+    const username = owner || this.getCurrentUsername();
     if (!username) return;
 
     const userCache = this.getUserCache(username);
@@ -315,10 +309,7 @@ async function handleDatabaseOperationFailure(
         eventName = 'playRecordsUpdated';
         break;
       case 'favorites':
-        freshData = await fetchFromApi<Record<string, Favorite>>(
-          `/api/favorites`
-        );
-        cacheManager.cacheFavorites(freshData);
+        freshData = await getFavoriteSync().refresh();
         eventName = 'favoritesUpdated';
         break;
       case 'searchHistory':
@@ -372,7 +363,10 @@ function publishPlayRecords(records: Record<string, PlayRecord>) {
 
 function readLocalPlayRecords(): Record<string, PlayRecord> {
   const raw = localStorage.getItem(PLAY_RECORDS_KEY);
-  return raw ? JSON.parse(raw) : {};
+  const value = raw ? JSON.parse(raw) : {};
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new Error('本机观看记录无法读取，请重试');
+  return value;
 }
 
 function getPlayRecordSync(): PlayRecordSync {
@@ -392,18 +386,35 @@ function getPlayRecordSync(): PlayRecordSync {
 }
 
 /** List views may render durable local checkpoints while a guarded refresh runs. */
-export async function getAllPlayRecords(): Promise<Record<string, PlayRecord>> {
+export function getPlayRecordsSnapshot(): Record<string, PlayRecord> | null {
+  if (typeof window === 'undefined') return null;
+  if (STORAGE_TYPE === 'localstorage') return readLocalPlayRecords();
+  return cacheManager.getCachedPlayRecords()
+    ? getPlayRecordSync().records()
+    : null;
+}
+
+export async function getAllPlayRecords({
+  fresh = false,
+  strict = false,
+}: { fresh?: boolean; strict?: boolean } = {}): Promise<
+  Record<string, PlayRecord>
+> {
   if (typeof window === 'undefined') return {};
   try {
     if (STORAGE_TYPE === 'localstorage') return readLocalPlayRecords();
     const client = getPlayRecordSync();
     const cached = cacheManager.getCachedPlayRecords();
-    if (cached) {
+    if (cached && !fresh) {
       void client.refresh().catch(() => undefined);
       return client.records();
     }
-    return await client.refresh().catch(() => client.records());
-  } catch {
+    return await client.refresh().catch((error) => {
+      if (strict) throw error;
+      return client.records();
+    });
+  } catch (error) {
+    if (strict) throw error;
     // Listing history must not prevent independent favorites/home content from rendering.
     return {};
   }
@@ -442,12 +453,105 @@ export async function savePlayRecord(
   if (typeof window === 'undefined') return;
   const key = generateStorageKey(source, id);
   if (STORAGE_TYPE !== 'localstorage') {
-    getPlayRecordSync().save(key, record, options);
+    const client = getPlayRecordSync();
+    client.save(
+      key,
+      preserveRecordPresentation(client.records()[key], record),
+      options
+    );
     return;
   }
-  const records = { ...readLocalPlayRecords(), [key]: record };
+  const before = readLocalPlayRecords();
+  const records = {
+    ...before,
+    [key]: preserveRecordPresentation(before[key], record),
+  };
   localStorage.setItem(PLAY_RECORDS_KEY, JSON.stringify(records));
   publishPlayRecords(records);
+}
+
+type RecordPresentation = Pick<
+  PlayRecord,
+  | 'completed'
+  | 'completed_at'
+  | 'completion_source'
+  | 'completed_episodes'
+  | 'hidden_from_continue'
+>;
+export type PlayRecordPresentationUndo = {
+  key: string;
+  owner: string;
+  before: RecordPresentation;
+  after: RecordPresentation;
+};
+
+const presentation = (record: PlayRecord): RecordPresentation => ({
+  completed: record.completed === true,
+  completed_at: record.completed_at,
+  completion_source: record.completion_source,
+  completed_episodes: record.completed_episodes,
+  hidden_from_continue: record.hidden_from_continue === true,
+});
+const recordOwner = () =>
+  STORAGE_TYPE === 'localstorage'
+    ? 'localstorage'
+    : getAuthInfoFromBrowserCookie()?.username || '';
+
+async function presentationRecord(key: string): Promise<PlayRecord> {
+  const result = await loadPlayRecord(...splitRecordKey(key));
+  if (result.status !== 'found')
+    throw new Error(
+      result.status === 'error' || result.status === 'conflict'
+        ? result.message
+        : '这条观看记录已不存在，请刷新后重试'
+    );
+  return result.record;
+}
+
+/** Changes only presentation metadata; the existing revision CAS remains authoritative. */
+export async function updatePlayRecordPresentation(
+  key: string,
+  change: { completed?: boolean; hidden_from_continue?: boolean }
+): Promise<PlayRecordPresentationUndo> {
+  const owner = recordOwner();
+  const record = await presentationRecord(key);
+  if (recordOwner() !== owner) throw new Error('登录状态已改变，请刷新页面');
+  const next = preserveRecordPresentation(record, {
+    ...record,
+    ...change,
+    ...(change.completed === true
+      ? {
+          completed_at: Date.now(),
+          completion_source: 'manual' as const,
+          completed_episodes: record.total_episodes,
+        }
+      : {}),
+  });
+  await savePlayRecord(...splitRecordKey(key), next);
+  return {
+    key,
+    owner,
+    before: presentation(record),
+    after: presentation(next),
+  };
+}
+
+/** Undo never restores an old playback position or overwrites a later status choice. */
+export async function undoPlayRecordPresentation(
+  change: PlayRecordPresentationUndo
+): Promise<boolean> {
+  if (recordOwner() !== change.owner)
+    throw new Error('登录状态已改变，请刷新页面');
+  const current = await presentationRecord(change.key);
+  if (recordOwner() !== change.owner)
+    throw new Error('登录状态已改变，请刷新页面');
+  if (JSON.stringify(presentation(current)) !== JSON.stringify(change.after))
+    return false;
+  await savePlayRecord(...splitRecordKey(change.key), {
+    ...current,
+    ...change.before,
+  });
+  return true;
 }
 
 export function flushPlayRecordWrites(
@@ -496,6 +600,16 @@ if (typeof window !== 'undefined') {
     const owner = getAuthInfoFromBrowserCookie()?.username;
     if (
       STORAGE_TYPE === 'localstorage' &&
+      (event.key === FAVORITES_KEY || event.key === null)
+    ) {
+      try {
+        publishFavorites(readLocalFavorites());
+      } catch {
+        /* Invalid external value. */
+      }
+    }
+    if (
+      STORAGE_TYPE === 'localstorage' &&
       (event.key === PLAY_RECORDS_KEY || event.key === null)
     ) {
       try {
@@ -509,6 +623,9 @@ if (typeof window !== 'undefined') {
     ) {
       try {
         publishPlayRecords(getPlayRecordSync().records());
+        const favorites = getFavoriteSync();
+        favorites.externalUpdate(cacheManager.getCachedFavorites(owner));
+        publishFavorites(favorites.snapshot() || {});
       } catch {
         /* The account may have changed. */
       }
@@ -738,240 +855,111 @@ export async function deleteSearchHistory(keyword: string): Promise<void> {
 
 // ---------------- 收藏相关 API ----------------
 
-/**
- * 获取全部收藏。
- * D1 存储模式下使用混合缓存策略：优先返回缓存数据，后台异步同步最新数据。
- */
-export async function getAllFavorites(): Promise<Record<string, Favorite>> {
-  // 服务器端渲染阶段直接返回空
-  if (typeof window === 'undefined') {
-    return {};
-  }
+const favoriteClients = new Map<string, FavoriteSync>();
 
-  // D1 存储模式：使用混合缓存策略
-  if (STORAGE_TYPE !== 'localstorage') {
-    // 优先从缓存获取数据
-    const cachedData = cacheManager.getCachedFavorites();
-
-    if (cachedData) {
-      // 返回缓存数据，同时后台异步更新
-      fetchFromApi<Record<string, Favorite>>(`/api/favorites`)
-        .then((freshData) => {
-          // 只有数据真正不同时才更新缓存
-          if (JSON.stringify(cachedData) !== JSON.stringify(freshData)) {
-            cacheManager.cacheFavorites(freshData);
-            // 触发数据更新事件
-            window.dispatchEvent(
-              new CustomEvent('favoritesUpdated', {
-                detail: freshData,
-              })
-            );
-          }
-        })
-        .catch((err) => {
-          console.warn('后台同步收藏失败:', err);
-        });
-
-      return cachedData;
-    } else {
-      // 缓存为空，直接从 API 获取并缓存
-      try {
-        const freshData = await fetchFromApi<Record<string, Favorite>>(
-          `/api/favorites`
-        );
-        cacheManager.cacheFavorites(freshData);
-        return freshData;
-      } catch (err) {
-        console.error('获取收藏失败:', err);
-        return {};
-      }
-    }
-  }
-
-  // localStorage 模式
-  try {
-    const raw = localStorage.getItem(FAVORITES_KEY);
-    if (!raw) return {};
-    return JSON.parse(raw) as Record<string, Favorite>;
-  } catch (err) {
-    console.error('读取收藏失败:', err);
-    return {};
-  }
+function publishFavorites(favorites: Record<string, Favorite>) {
+  window.dispatchEvent(
+    new CustomEvent('favoritesUpdated', { detail: favorites })
+  );
 }
 
-/**
- * 保存收藏。
- * D1 存储模式下使用乐观更新：先更新缓存，再异步同步到数据库。
- */
+function readLocalFavorites(): Record<string, Favorite> {
+  const raw = localStorage.getItem(FAVORITES_KEY);
+  const value = raw ? JSON.parse(raw) : {};
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new Error('本机收藏记录无法读取，请重试');
+  return value;
+}
+
+function getFavoriteSync(): FavoriteSync {
+  const owner = getAuthInfoFromBrowserCookie()?.username;
+  if (!owner) throw new Error('登录已失效，请重新登录');
+  let client = favoriteClients.get(owner);
+  if (!client) {
+    client = new FavoriteSync({
+      read: () => cacheManager.getCachedFavorites(owner),
+      write: (value) => cacheManager.cacheFavorites(value, owner),
+      publish: publishFavorites,
+      isCurrent: () => getAuthInfoFromBrowserCookie()?.username === owner,
+      fetch: () => fetchFromApi<Record<string, Favorite>>('/api/favorites'),
+      mutate: async (key, favorite) => {
+        const response = await fetchRecordResponse(
+          key && !favorite
+            ? `/api/favorites?key=${encodeURIComponent(key)}`
+            : '/api/favorites',
+          favorite
+            ? {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ key, favorite }),
+              }
+            : { method: 'DELETE' }
+        );
+        if (response.status < 200 || response.status >= 300)
+          throw new Error(
+            response.status === 401
+              ? '登录已失效，请重新登录'
+              : '收藏操作未能保存，请重试'
+          );
+      },
+    });
+    favoriteClients.set(owner, client);
+  }
+  return client;
+}
+
+/** Existing favorites can render immediately, independently of history decoration. */
+export function getFavoritesSnapshot(): Record<string, Favorite> | null {
+  if (typeof window === 'undefined') return null;
+  return STORAGE_TYPE === 'localstorage'
+    ? readLocalFavorites()
+    : getFavoriteSync().snapshot();
+}
+
+/** A fresh read rejects on failure; failure must never masquerade as an empty list. */
+export async function getAllFavorites(
+  options: { fresh?: boolean } = {}
+): Promise<Record<string, Favorite>> {
+  if (typeof window === 'undefined') return {};
+  return STORAGE_TYPE === 'localstorage'
+    ? readLocalFavorites()
+    : getFavoriteSync().get(options);
+}
+
 export async function saveFavorite(
   source: string,
   id: string,
   favorite: Favorite
 ): Promise<void> {
+  if (typeof window === 'undefined') return;
   const key = generateStorageKey(source, id);
-
-  // D1 存储模式：乐观更新策略
-  if (STORAGE_TYPE !== 'localstorage') {
-    // 立即更新缓存
-    const cachedFavorites = cacheManager.getCachedFavorites() || {};
-    cachedFavorites[key] = favorite;
-    cacheManager.cacheFavorites(cachedFavorites);
-
-    // 触发立即更新事件
-    window.dispatchEvent(
-      new CustomEvent('favoritesUpdated', {
-        detail: cachedFavorites,
-      })
-    );
-
-    // 异步同步到数据库
-    try {
-      const res = await fetch('/api/favorites', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ key, favorite }),
-      });
-      if (!res.ok) throw new Error(`保存收藏失败: ${res.status}`);
-    } catch (err) {
-      await handleDatabaseOperationFailure('favorites', err);
-      throw err;
-    }
-    return;
-  }
-
-  // localStorage 模式
-  if (typeof window === 'undefined') {
-    console.warn('无法在服务端保存收藏到 localStorage');
-    return;
-  }
-
-  try {
-    const allFavorites = await getAllFavorites();
-    allFavorites[key] = favorite;
-    localStorage.setItem(FAVORITES_KEY, JSON.stringify(allFavorites));
-    window.dispatchEvent(
-      new CustomEvent('favoritesUpdated', {
-        detail: allFavorites,
-      })
-    );
-  } catch (err) {
-    console.error('保存收藏失败:', err);
-    throw err;
-  }
+  if (STORAGE_TYPE !== 'localstorage')
+    return getFavoriteSync().mutate(key, favorite);
+  const favorites = { ...readLocalFavorites(), [key]: favorite };
+  localStorage.setItem(FAVORITES_KEY, JSON.stringify(favorites));
+  publishFavorites(favorites);
 }
 
-/**
- * 删除收藏。
- * D1 存储模式下使用乐观更新：先更新缓存，再异步同步到数据库。
- */
 export async function deleteFavorite(
   source: string,
   id: string
 ): Promise<void> {
+  if (typeof window === 'undefined') return;
   const key = generateStorageKey(source, id);
-
-  // D1 存储模式：乐观更新策略
-  if (STORAGE_TYPE !== 'localstorage') {
-    // 立即更新缓存
-    const cachedFavorites = cacheManager.getCachedFavorites() || {};
-    delete cachedFavorites[key];
-    cacheManager.cacheFavorites(cachedFavorites);
-
-    // 触发立即更新事件
-    window.dispatchEvent(
-      new CustomEvent('favoritesUpdated', {
-        detail: cachedFavorites,
-      })
-    );
-
-    // 异步同步到数据库
-    try {
-      const res = await fetch(`/api/favorites?key=${encodeURIComponent(key)}`, {
-        method: 'DELETE',
-      });
-      if (!res.ok) throw new Error(`删除收藏失败: ${res.status}`);
-    } catch (err) {
-      await handleDatabaseOperationFailure('favorites', err);
-      throw err;
-    }
-    return;
-  }
-
-  // localStorage 模式
-  if (typeof window === 'undefined') {
-    console.warn('无法在服务端删除收藏到 localStorage');
-    return;
-  }
-
-  try {
-    const allFavorites = await getAllFavorites();
-    delete allFavorites[key];
-    localStorage.setItem(FAVORITES_KEY, JSON.stringify(allFavorites));
-    window.dispatchEvent(
-      new CustomEvent('favoritesUpdated', {
-        detail: allFavorites,
-      })
-    );
-  } catch (err) {
-    console.error('删除收藏失败:', err);
-    throw err;
-  }
+  if (STORAGE_TYPE !== 'localstorage')
+    return getFavoriteSync().mutate(key, null);
+  const favorites = { ...readLocalFavorites() };
+  delete favorites[key];
+  localStorage.setItem(FAVORITES_KEY, JSON.stringify(favorites));
+  publishFavorites(favorites);
 }
 
-/**
- * 判断是否已收藏。
- * D1 存储模式下使用混合缓存策略：优先返回缓存数据，后台异步同步最新数据。
- */
 export async function isFavorited(
   source: string,
   id: string
 ): Promise<boolean> {
-  const key = generateStorageKey(source, id);
-
-  // D1 存储模式：使用混合缓存策略
-  if (STORAGE_TYPE !== 'localstorage') {
-    const cachedFavorites = cacheManager.getCachedFavorites();
-
-    if (cachedFavorites) {
-      // 返回缓存数据，同时后台异步更新
-      fetchFromApi<Record<string, Favorite>>(`/api/favorites`)
-        .then((freshData) => {
-          // 只有数据真正不同时才更新缓存
-          if (JSON.stringify(cachedFavorites) !== JSON.stringify(freshData)) {
-            cacheManager.cacheFavorites(freshData);
-            // 触发数据更新事件
-            window.dispatchEvent(
-              new CustomEvent('favoritesUpdated', {
-                detail: freshData,
-              })
-            );
-          }
-        })
-        .catch((err) => {
-          console.warn('后台同步收藏失败:', err);
-        });
-
-      return !!cachedFavorites[key];
-    } else {
-      // 缓存为空，直接从 API 获取并缓存
-      try {
-        const freshData = await fetchFromApi<Record<string, Favorite>>(
-          `/api/favorites`
-        );
-        cacheManager.cacheFavorites(freshData);
-        return !!freshData[key];
-      } catch (err) {
-        console.error('检查收藏状态失败:', err);
-        return false;
-      }
-    }
-  }
-
-  // localStorage 模式
-  const allFavorites = await getAllFavorites();
-  return !!allFavorites[key];
+  const favorites = await getAllFavorites();
+  return Boolean(favorites[generateStorageKey(source, id)]);
 }
 
 /**
@@ -1015,45 +1003,13 @@ export async function clearAllPlayRecords(): Promise<void> {
   );
 }
 
-/**
- * 清空全部收藏
- * D1 存储模式下使用乐观更新：先更新缓存，再异步同步到数据库。
- */
+/** Clear is serialized with single-item mutations and rolls back on failure. */
 export async function clearAllFavorites(): Promise<void> {
-  // D1 存储模式：乐观更新策略
-  if (STORAGE_TYPE !== 'localstorage') {
-    // 立即更新缓存
-    cacheManager.cacheFavorites({});
-
-    // 触发立即更新事件
-    window.dispatchEvent(
-      new CustomEvent('favoritesUpdated', {
-        detail: {},
-      })
-    );
-
-    // 异步同步到数据库
-    try {
-      const res = await fetch(`/api/favorites`, {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-      });
-      if (!res.ok) throw new Error(`清空收藏失败: ${res.status}`);
-    } catch (err) {
-      await handleDatabaseOperationFailure('favorites', err);
-      throw err;
-    }
-    return;
-  }
-
-  // localStorage 模式
   if (typeof window === 'undefined') return;
+  if (STORAGE_TYPE !== 'localstorage')
+    return getFavoriteSync().mutate(null, null);
   localStorage.removeItem(FAVORITES_KEY);
-  window.dispatchEvent(
-    new CustomEvent('favoritesUpdated', {
-      detail: {},
-    })
-  );
+  publishFavorites({});
 }
 
 // ---------------- 混合缓存辅助函数 ----------------
@@ -1063,7 +1019,8 @@ export async function clearAllFavorites(): Promise<void> {
  * 用于用户登出时清理缓存
  */
 export function clearUserCache(): void {
-  if (STORAGE_TYPE === 'd1') {
+  favoriteClients.clear();
+  if (STORAGE_TYPE !== 'localstorage') {
     cacheManager.clearUserCache();
   }
 }
@@ -1078,28 +1035,14 @@ export async function refreshAllCache(): Promise<void> {
   try {
     // 并行刷新所有数据
     const [playRecords, favorites, searchHistory] = await Promise.allSettled([
-      fetchFromApi<Record<string, PlayRecord>>(`/api/playrecords`),
-      fetchFromApi<Record<string, Favorite>>(`/api/favorites`),
+      getPlayRecordSync().refresh(),
+      getFavoriteSync().refresh(),
       fetchFromApi<string[]>(`/api/searchhistory`),
     ]);
 
-    if (playRecords.status === 'fulfilled') {
-      cacheManager.cachePlayRecords(playRecords.value);
-      window.dispatchEvent(
-        new CustomEvent('playRecordsUpdated', {
-          detail: playRecords.value,
-        })
-      );
-    }
-
-    if (favorites.status === 'fulfilled') {
-      cacheManager.cacheFavorites(favorites.value);
-      window.dispatchEvent(
-        new CustomEvent('favoritesUpdated', {
-          detail: favorites.value,
-        })
-      );
-    }
+    // Both clients commit and publish only guarded snapshots themselves.
+    void playRecords;
+    void favorites;
 
     if (searchHistory.status === 'fulfilled') {
       cacheManager.cacheSearchHistory(searchHistory.value);

@@ -5,11 +5,28 @@ import { useCallback, useEffect, useState } from 'react';
 export interface PlaybackPreferences {
   mode: 'smooth' | 'quality';
   diagnostics: boolean;
+  volume: number;
+  muted: boolean;
+  rate: number;
+  autoMini: boolean;
+  autoNext: boolean;
+  audioLanguage: string;
+  subtitleLanguage: string;
 }
+
+export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4, 5];
+export const LONG_PRESS_RATES = [1.5, 2, 2.5, 3, 4, 5];
 
 export const DEFAULT_PLAYBACK_PREFERENCES: PlaybackPreferences = {
   mode: 'smooth',
   diagnostics: false,
+  volume: 0.7,
+  muted: false,
+  rate: 1,
+  autoMini: false,
+  autoNext: true,
+  audioLanguage: '',
+  subtitleLanguage: '',
 };
 
 export const PLAYBACK_PREFERENCES_KEY = 'moontv:playback-preferences:v1';
@@ -26,6 +43,25 @@ function normalizePreferences(value: unknown): PlaybackPreferences {
   return {
     mode: saved?.mode === 'quality' ? 'quality' : 'smooth',
     diagnostics: saved?.diagnostics === true,
+    volume:
+      typeof saved?.volume === 'number' && Number.isFinite(saved.volume)
+        ? Math.max(0, Math.min(1, saved.volume))
+        : 0.7,
+    muted: saved?.muted === true,
+    rate:
+      typeof saved?.rate === 'number' && PLAYBACK_RATES.includes(saved.rate)
+        ? saved.rate
+        : 1,
+    autoMini: saved?.autoMini === true,
+    autoNext: saved?.autoNext !== false,
+    audioLanguage:
+      typeof saved?.audioLanguage === 'string'
+        ? saved.audioLanguage.slice(0, 64)
+        : '',
+    subtitleLanguage:
+      typeof saved?.subtitleLanguage === 'string'
+        ? saved.subtitleLanguage.slice(0, 64)
+        : '',
   };
 }
 

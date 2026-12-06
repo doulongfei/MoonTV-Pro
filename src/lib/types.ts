@@ -19,6 +19,14 @@ export interface PlayRecord {
   play_source?: string;
   /** Assigned atomically by storage; missing on legacy records means revision zero. */
   revision?: number;
+  /** Explicit final-episode ended or a manual action; index alone never means completion. */
+  completed?: boolean;
+  completed_at?: number;
+  completion_source?: 'ended' | 'manual';
+  completed_episodes?: number;
+  /** Hiding a continue-watching card leaves every source's resume record intact. */
+  hidden_from_continue?: boolean;
+  douban_id?: number;
 }
 
 export interface PlayRecordWriteCondition {
@@ -41,7 +49,7 @@ export interface Favorite {
   year: string;
   cover: string;
   save_time: number; // 记录保存时间（时间戳）
-  search_title: string; // 搜索时使用的标题
+  search_title?: string; // 搜索时使用的标题
 }
 
 // 存储接口

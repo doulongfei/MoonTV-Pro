@@ -1,15 +1,18 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useId, useRef } from 'react';
 import { createPortal } from 'react-dom';
 
 export default function SourceDialog({
   children,
   onClose,
+  title = '选择其他线路',
 }: {
   children: React.ReactNode;
   onClose: () => void;
+  title?: string;
 }) {
+  const titleId = useId();
   const ref = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
@@ -67,12 +70,12 @@ export default function SourceDialog({
         ref={ref}
         role='dialog'
         aria-modal='true'
-        aria-labelledby='source-dialog-title'
+        aria-labelledby={titleId}
         className='flex h-[min(680px,90vh)] w-full max-w-xl flex-col rounded-2xl bg-white p-5 text-gray-900 shadow-xl dark:bg-gray-900 dark:text-gray-100'
       >
         <div className='mb-3 flex items-center justify-between'>
-          <h2 id='source-dialog-title' className='text-lg font-semibold'>
-            选择其他线路
+          <h2 id={titleId} className='text-lg font-semibold'>
+            {title}
           </h2>
           <button
             type='button'

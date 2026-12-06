@@ -160,7 +160,7 @@ div[data-media-provider] video {
   background-color: #000 !important; /* 其余区域填充为黑色 */
 }
 
-/* 隐藏移动端竖屏时的 pip 按钮 */
+/* Secondary controls remain available in the keyboard-accessible More menu. */
 @media (max-width: 768px) {
   .art-control-pip {
     display: none !important;
@@ -173,4 +173,33 @@ div[data-media-provider] video {
   .art-control-volume {
     display: none !important;
   }
+
+  .art-control-setting,
+  .art-control-viewing-episodes,
+  .art-control-viewing-sources {
+    display: none !important;
+  }
+  .art-controls-right .art-control {
+    min-width: 32px;
+  }
+}
+
+.art-video-player [tabindex='0']:focus-visible {
+  outline: 2px solid #4ade80;
+  outline-offset: -2px;
+}
+.art-mini-popup .moontv-mini-return {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  z-index: 10;
+  min-height: 36px;
+  border-radius: 6px;
+  padding: 6px 10px;
+  background: rgba(0, 0, 0, 0.8);
+  color: white;
+  font-size: 13px;
+}
+.art-mini-popup .moontv-mini-return:focus-visible {
+  outline: 2px solid #4ade80;
 }

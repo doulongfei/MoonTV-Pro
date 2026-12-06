@@ -23,6 +23,7 @@ function session(
     destroy: jest.fn(),
     retry: jest.fn(),
     setQuality: jest.fn(),
+    setPaused: jest.fn(),
     getPlaybackIntent: jest.fn(() => ({
       paused: status === 'paused',
       playbackRate: 1,
@@ -62,6 +63,41 @@ afterEach(() => {
 });
 
 describe('playback status controls', () => {
+  it('does not attach a restart action to a favorite error', () => {
+    const retry = jest.fn();
+    render(
+      <PlaybackStatus
+        {...props(session('playing', true))}
+        notice={{
+          kind: 'error',
+          message: '收藏保存失败',
+          action: { label: '重试收藏', run: retry },
+        }}
+      />
+    );
+    expect(
+      screen.queryByRole('button', { name: /开头播放/ })
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '重试收藏' }));
+    expect(retry).toHaveBeenCalledTimes(1);
+  });
+
+  it('dismisses success once even while playback metrics rerender', () => {
+    const input = props(session('playing', true));
+    const notice = { kind: 'success' as const, message: '已切换线路' };
+    const view = render(<PlaybackStatus {...input} notice={notice} />);
+    act(() => jest.advanceTimersByTime(3000));
+    const currentDismiss = jest.fn();
+    view.rerender(
+      <PlaybackStatus
+        {...input}
+        notice={notice}
+        onDismissNotice={currentDismiss}
+      />
+    );
+    act(() => jest.advanceTimersByTime(1500));
+    expect(currentDismiss).toHaveBeenCalledTimes(1);
+  });
   it.each([
     { ready: false, label: '点击播放' },
     { ready: true, label: '继续播放' },

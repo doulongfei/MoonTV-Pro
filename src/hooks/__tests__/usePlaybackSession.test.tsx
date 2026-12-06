@@ -151,6 +151,21 @@ const transientError = () => ({
 });
 
 describe('usePlaybackSession lifecycle', () => {
+  it('records an explicit pause intent while the loading video is already physically paused', () => {
+    const media = createVideo();
+    const { result } = renderHook(() =>
+      usePlaybackSession({ preference: 'smooth' })
+    );
+    act(() => {
+      result.current.attach(media.video, 'https://video.example/a.m3u8');
+      result.current.setPaused(true);
+      media.loaded();
+      media.frame(0);
+    });
+    expect(result.current.getPlaybackIntent()?.paused).toBe(true);
+    expect(media.video.play).not.toHaveBeenCalled();
+    expect(result.current.status).toBe('paused');
+  });
   beforeEach(() => {
     jest.useFakeTimers();
     fakeHls.instances.length = 0;
