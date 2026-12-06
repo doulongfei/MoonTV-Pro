@@ -49,6 +49,8 @@ export interface ManagedSource {
   origins: SourceOrigin[];
   diagnostic?: SourceDiagnostic;
   requiresCheck?: boolean;
+  /** Preserves manual management intent while excluding incompatible legacy adapters. */
+  unsupportedReason?: string;
 }
 
 export type CandidateState =

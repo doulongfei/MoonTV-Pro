@@ -375,3 +375,102 @@ test('subscription rename and removal are observations that preserve local name 
     )?.missingSince
   ).toEqual(expect.any(Number));
 });
+
+test('legacy spider entries are excluded from new checks and old queued entries consume no quota', async () => {
+  const catalog = await mutateSourceCatalog((draft) => {
+    draft.settings.automaticChecks = false;
+    draft.sources.push({
+      ...copy(draft.sources[0]),
+      key: 'spider',
+      api: 'csp_Legacy',
+      name: '旧爬虫',
+    });
+  });
+  const request = await submitSourceJob(
+    {
+      action: 'check',
+      keys: ['old', 'spider'],
+      operationId: 'compatible-only',
+      expectedRevision: catalog.revision,
+    },
+    'admin'
+  );
+  expect(request.jobs[0].targets.map((target) => target.id)).toEqual(['old']);
+  const queued = await mutateSourceCatalog(
+    (draft) => {
+      appendJob(
+        draft,
+        'check',
+        [{ kind: 'source', id: 'spider', version: 1, label: '旧爬虫' }],
+        '旧任务'
+      );
+    },
+    { management: false }
+  );
+  const job = queued.jobs.find((entry) => entry.actor === '旧任务')!;
+  await processSourceJob(job.id);
+  expect(
+    mockDocument!.jobs.find((entry) => entry.id === job.id)?.results[0].status
+  ).toBe('skipped');
+  expect(mockDocument!.usage.checks).toBe(0);
+  expect(mockDiagnose).not.toHaveBeenCalled();
+  expect(
+    mockDocument!.sources.find((source) => source.key === 'spider')?.state
+  ).toBe('active');
+});
+
+test('unsupported pending candidates are skipped once without automatic rescheduling or quota use', async () => {
+  const preview = await previewImport(
+    {
+      action: 'preview',
+      format: 'single',
+      input: 'https://fresh.example.com/api',
+      operationId: 'preview-legacy-candidate',
+      expectedRevision: 0,
+    },
+    'admin'
+  );
+  const legacy = await mutateSourceCatalog((draft) => {
+    draft.settings.automaticChecks = true;
+    draft.candidates[0].api += '?at=xml';
+  });
+  const candidate = legacy.candidates[0];
+  expect(preview.candidates[0].state).toBe('pending');
+  const selected = await submitSourceJob(
+    {
+      action: 'check',
+      keys: ['old'],
+      candidateIds: [candidate.id],
+      operationId: 'skip-unsupported-candidate',
+      expectedRevision: legacy.revision,
+    },
+    'admin'
+  );
+  expect(selected.jobs[0].targets.map((target) => target.id)).toEqual(['old']);
+  const queued = await mutateSourceCatalog(
+    (draft) => {
+      draft.jobs = [];
+      appendJob(
+        draft,
+        'check',
+        [
+          {
+            kind: 'candidate',
+            id: candidate.id,
+            version: 1,
+            label: '旧 XML 候选',
+          },
+        ],
+        '旧任务'
+      );
+    },
+    { management: false }
+  );
+  mockSend.mockClear();
+  await processSourceJob(queued.jobs[0].id);
+  expect(mockDocument!.jobs).toHaveLength(1);
+  expect(mockDocument!.jobs[0].results[0].status).toBe('skipped');
+  expect(mockDocument!.usage.checks).toBe(0);
+  expect(mockDiagnose).not.toHaveBeenCalled();
+  expect(mockSend).not.toHaveBeenCalled();
+});

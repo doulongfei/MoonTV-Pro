@@ -1,6 +1,6 @@
 /** @jest-environment node */
 /* eslint-disable @typescript-eslint/no-non-null-assertion -- fixtures are initialized before assertions */
-import { endpointIdentity, parseSourceInput } from '../model';
+import { classifyEntry, endpointIdentity, parseSourceInput } from '../model';
 import { getSourceCatalog, mutateSourceCatalog } from '../repository';
 import { applySourceCommand, previewImport } from '../service';
 import type { SourceCatalog, SourceCommand } from '../types';
@@ -124,6 +124,24 @@ test('preview includes archived duplicates and stages address changes instead of
   expect(preview.sources[0].state).toBe('archived');
   expect(preview.sources[1].api).toBe('https://paused.example.com/api');
   expect(preview.sources[1].name).toBe('原有暂停');
+});
+
+test('explicit XML and encoded JAR endpoints remain unsupported in imports and old candidate previews', async () => {
+  const catalog = await getSourceCatalog();
+  for (const api of [
+    'https://video.example.com/api?at=xml',
+    'https://video.example.com/feed.xml',
+    'https://video.example.com/spider%2Ejar?version=2',
+  ]) {
+    const entry = parseSourceInput(api)[0];
+    expect(entry.kind).toBe('unsupported');
+    expect(classifyEntry({ ...entry, kind: 'new' }, catalog).kind).toBe(
+      'unsupported'
+    );
+  }
+  expect(
+    parseSourceInput('https://video.example.com/unknown-api')[0].kind
+  ).toBe('new');
 });
 
 test('commit requires current passed evidence for active, allows paused, and replay is idempotent', async () => {

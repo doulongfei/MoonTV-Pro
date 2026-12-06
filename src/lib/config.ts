@@ -7,6 +7,7 @@ import {
 } from './request-control';
 import runtimeConfig from './runtime';
 import { SearchRequestCache } from './search-cache';
+import { unsupportedSourceReason } from './sources/capability';
 import type { AdminAccountChange } from './types';
 
 export interface ApiSite {
@@ -291,15 +292,15 @@ export async function getCacheTime(): Promise<number> {
 
 /** Legacy projection retained for callers outside the source-management path. */
 export function availableApiSites(config: AdminConfig): ApiSite[] {
-  return config.SourceConfig.filter((source) => !source.disabled).map(
-    (source) => ({
-      key: source.key,
-      name: source.name,
-      api: source.api,
-      detail: source.detail,
-      state: 'active',
-    })
-  );
+  return config.SourceConfig.filter(
+    (source) => !source.disabled && !unsupportedSourceReason(source.api)
+  ).map((source) => ({
+    key: source.key,
+    name: source.name,
+    api: source.api,
+    detail: source.detail,
+    state: 'active',
+  }));
 }
 
 export async function getAvailableApiSites(
@@ -308,7 +309,7 @@ export async function getAvailableApiSites(
   const { getSourceCatalog } = await import('./sources/repository');
   const catalog = await getSourceCatalog(signal);
   return catalog.sources
-    .filter((source) => source.state === 'active')
+    .filter((source) => source.state === 'active' && !source.unsupportedReason)
     .map((source) => ({
       key: source.key,
       name: source.name,

@@ -6,6 +6,7 @@ import {
   throwIfAborted,
 } from '@/lib/request-control';
 
+import { unsupportedSourceReason } from './capability';
 import { SourceRequestError } from './model';
 import type { SourceCatalog, SourceOperation } from './types';
 
@@ -31,6 +32,7 @@ export async function initialSourceCatalog(
       from: source.from,
       state: source.disabled ? 'paused' : 'active',
       protocol: 'maccms-json',
+      unsupportedReason: unsupportedSourceReason(source.api),
       version: 1,
       createdAt: now,
       updatedAt: now,
@@ -80,7 +82,15 @@ function validateCatalog(value: SourceCatalog): SourceCatalog {
       'CATALOG_INVALID'
     );
   }
-  return value;
+  // Capability is derived from the current address. Do not change the saved
+  // management state, identity or revisions, and do not mutate an SDK snapshot.
+  return {
+    ...value,
+    sources: value.sources.map((source) => ({
+      ...source,
+      unsupportedReason: unsupportedSourceReason(source.api),
+    })),
+  };
 }
 
 export async function getSourceCatalog(

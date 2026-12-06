@@ -1,6 +1,7 @@
 import JSON5 from 'json5';
 import { createHash } from 'node:crypto';
 
+import { unsupportedSourceReason } from './capability';
 import { validatePublicUrl } from './safe-fetch';
 import type {
   ImportEntry,
@@ -135,6 +136,9 @@ export function parseSourceInput(input: string, name?: string): ImportEntry[] {
       const url = validatePublicUrl(api);
       entry.api = url.toString();
       entry.name ||= url.hostname;
+      const unsupported = unsupportedSourceReason(entry.api);
+      if (unsupported)
+        return { ...entry, kind: 'unsupported', reason: unsupported };
       if (entry.detail)
         entry.detail = validatePublicUrl(entry.detail).toString();
     } catch (error) {
@@ -154,6 +158,9 @@ export function classifyEntry(
   catalog: SourceCatalog
 ): ImportEntry {
   if (entry.kind === 'invalid' || entry.kind === 'unsupported') return entry;
+  const unsupported = unsupportedSourceReason(entry.api);
+  if (unsupported)
+    return { ...entry, kind: 'unsupported', reason: unsupported };
   const existing = catalog.sources.find((source) =>
     sameEndpoint(source.api, entry.api)
   );

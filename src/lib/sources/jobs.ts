@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import { RECOMMENDED_SOURCES } from '@/lib/recommended_sources';
 
+import { unsupportedSourceReason } from './capability';
 import { diagnoseSource } from './diagnostics';
 import {
   classifyEntry,
@@ -84,6 +85,7 @@ function targets(
       .filter(
         (source) =>
           source.state !== 'archived' &&
+          !unsupportedSourceReason(source.api) &&
           (!selected || keys?.includes(source.key))
       )
       .map(
@@ -98,6 +100,7 @@ function targets(
       .filter(
         (candidate) =>
           candidate.protocol &&
+          !unsupportedSourceReason(candidate.api) &&
           !['ignored', 'connected', 'unsupported'].includes(candidate.state) &&
           candidates?.includes(candidate.id)
       )
@@ -322,8 +325,20 @@ export async function processSourceJob(jobId: string): Promise<void> {
         return;
       }
       resetBudget(catalog);
-      if (
+      const checkedRecord =
+        claim.kind === 'source'
+          ? catalog.sources.find((entry) => entry.key === claim?.id)
+          : claim.kind === 'candidate'
+          ? catalog.candidates.find((entry) => entry.id === claim?.id)
+          : undefined;
+      const countCheck =
         job.type === 'check' &&
+        checkedRecord &&
+        checkedRecord.version === claim.version &&
+        !unsupportedSourceReason(checkedRecord.api) &&
+        !['archived', 'ignored', 'connected'].includes(checkedRecord.state);
+      if (
+        countCheck &&
         catalog.usage.checks >= catalog.settings.dailyCheckLimit
       ) {
         job.message = '已达到每日检查上限，已完成结果保留；明日可重试剩余项';
@@ -332,7 +347,7 @@ export async function processSourceJob(jobId: string): Promise<void> {
         claim = undefined;
         return;
       }
-      if (job.type === 'check') catalog.usage.checks++;
+      if (countCheck) catalog.usage.checks++;
       job.state = 'running';
       job.startedAt ||= now;
       job.updatedAt = now;
@@ -362,6 +377,8 @@ export async function processSourceJob(jobId: string): Promise<void> {
         ['archived', 'ignored', 'connected'].includes(source.state)
       )
         skipped = '来源状态或地址已变化，跳过旧检查';
+      else if (unsupportedSourceReason(source.api))
+        skipped = `接口不兼容：${unsupportedSourceReason(source.api)}`;
       else diagnostic = await diagnoseSource(source);
     } else if (target.id === 'builtin-directory') {
       discovered = parseSourceInput(JSON.stringify(RECOMMENDED_SOURCES));
@@ -604,6 +621,7 @@ async function scheduleCandidateChecks(): Promise<void> {
       const candidates = draft.candidates.filter(
         (candidate) =>
           candidate.protocol &&
+          !unsupportedSourceReason(candidate.api) &&
           ['pending', 'failed', 'ready'].includes(candidate.state) &&
           (!candidate.diagnostic || candidate.diagnostic.expiresAt < Date.now())
       );

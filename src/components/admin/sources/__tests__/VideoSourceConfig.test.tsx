@@ -60,6 +60,87 @@ describe('video source workbench', () => {
     );
   });
 
+  it('explains an incompatible legacy interface and disables checks without changing its manual state', async () => {
+    const data = snapshot();
+    data.catalog.sources[0] = {
+      ...source('a'),
+      api: 'csp_LegacySpider',
+      unsupportedReason: '此地址需要专用爬虫，当前仅支持 HTTP(S) JSON 接口。',
+    };
+    global.fetch = jest.fn().mockResolvedValue(response(data));
+    render(<VideoSourceConfig />);
+    expect(await screen.findByText('接口不兼容')).toBeInTheDocument();
+    expect(screen.getByText('暂不参与搜索')).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: '检查来源A接口' })
+    ).toBeDisabled();
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择来源来源A' }));
+    expect(
+      screen.getByRole('button', { name: '检查所选兼容来源（0 项）' })
+    ).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '来源A' }));
+    const dialog = await screen.findByRole('dialog', { name: '来源A' });
+    expect(
+      within(dialog).getByRole('heading', { name: '使用状态：使用中' })
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(
+        '此地址需要专用爬虫，当前仅支持 HTTP(S) JSON 接口。'
+      )
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole('button', { name: '检查接口' })
+    ).toBeDisabled();
+    expect(
+      within(dialog).getByRole('button', { name: '编辑来源' })
+    ).toBeEnabled();
+    expect(
+      within(dialog).getByRole('button', { name: '暂停推荐' })
+    ).toBeEnabled();
+    expect(
+      within(dialog).getByRole('button', { name: '归档来源' })
+    ).toBeEnabled();
+    expect(
+      (global.fetch as jest.Mock).mock.calls.every(
+        ([, init]) => init.method === 'GET'
+      )
+    ).toBe(true);
+  });
+
+  it('excludes incompatible interfaces from all-source and selected-source checks', async () => {
+    const data = snapshot();
+    data.catalog.sources[0] = {
+      ...source('a'),
+      unsupportedReason: '不支持的接口',
+    };
+    const writes: SourceCommand[] = [];
+    global.fetch = jest.fn(async (_url: unknown, init?: RequestInit) => {
+      if (init?.method === 'POST') writes.push(JSON.parse(init.body as string));
+      return response(data);
+    });
+    render(<VideoSourceConfig />);
+    await screen.findByRole('button', { name: '添加来源' });
+    fireEvent.click(screen.getByText('更多操作'));
+    fireEvent.click(screen.getByRole('button', { name: '检查全部兼容来源' }));
+    await waitFor(() =>
+      expect(writes[0]).toMatchObject({ action: 'check', keys: ['b'] })
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: '检查来源B接口' })
+      ).toBeEnabled()
+    );
+    fireEvent.click(
+      screen.getByRole('checkbox', { name: '全选当前列表（2 项）' })
+    );
+    fireEvent.click(
+      screen.getByRole('button', { name: '检查所选兼容来源（1 项）' })
+    );
+    await waitFor(() =>
+      expect(writes[1]).toMatchObject({ action: 'check', keys: ['b'] })
+    );
+  });
+
   it('explains upstream renaming and removal without changing a connected source', async () => {
     const data = snapshot();
     data.catalog.sources[0].origins = [

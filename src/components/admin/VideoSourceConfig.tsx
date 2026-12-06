@@ -55,12 +55,14 @@ type Confirmation = {
 
 function needsAttention(source: {
   diagnostic?: Parameters<typeof diagnosticText>[0];
+  unsupportedReason?: string;
   version: number;
   state: SourceState;
 }) {
   return (
     source.state !== 'archived' &&
-    diagnosticText(source.diagnostic, source.version) !== '接口检查通过'
+    (Boolean(source.unsupportedReason) ||
+      diagnosticText(source.diagnostic, source.version) !== '接口检查通过')
   );
 }
 function candidateRank(candidate: SourceCandidate): number {
@@ -111,6 +113,15 @@ export function VideoSourceConfig(
     () =>
       catalog?.sources
         .filter((source) => source.state !== 'archived')
+        .map((source) => source.key) ?? [],
+    [catalog?.sources]
+  );
+  const checkableKeys = useMemo(
+    () =>
+      catalog?.sources
+        .filter(
+          (source) => source.state !== 'archived' && !source.unsupportedReason
+        )
         .map((source) => source.key) ?? [],
     [catalog?.sources]
   );
@@ -273,6 +284,9 @@ export function VideoSourceConfig(
   ]);
   const visibleKeys = sources.map((source) => source.key);
   const safeSelection = selected.filter((key) => visibleKeys.includes(key));
+  const checkableSelection = safeSelection.filter((key) =>
+    checkableKeys.includes(key)
+  );
   const allSelected =
     visibleKeys.length > 0 && safeSelection.length === visibleKeys.length;
   const candidates = useMemo(
@@ -647,12 +661,12 @@ export function VideoSourceConfig(
                     <button
                       type='button'
                       className={`${buttonClass} w-full justify-start`}
-                      disabled={blocked || !availableKeys.length}
+                      disabled={blocked || !checkableKeys.length}
                       onClick={() =>
-                        perform({ action: 'check', keys: availableKeys })
+                        perform({ action: 'check', keys: checkableKeys })
                       }
                     >
-                      检查全部未归档来源
+                      检查全部兼容来源
                     </button>
                     <button
                       type='button'
@@ -710,13 +724,18 @@ export function VideoSourceConfig(
                         <>
                           <button
                             type='button'
-                            disabled={blocked}
+                            disabled={blocked || !checkableSelection.length}
                             className={buttonClass}
                             onClick={() =>
-                              perform({ action: 'check', keys: safeSelection })
+                              perform({
+                                action: 'check',
+                                keys: checkableSelection,
+                              })
                             }
                           >
-                            检查所选
+                            {checkableSelection.length === safeSelection.length
+                              ? '检查所选'
+                              : `检查所选兼容来源（${checkableSelection.length} 项）`}
                           </button>
                           <button
                             type='button'
@@ -864,10 +883,24 @@ export function VideoSourceConfig(
                           <span>{sourceStateLabel[source.state]}</span>
                         </td>
                         <td className='block px-2 lg:table-cell lg:py-4'>
-                          <DiagnosticSummary
-                            diagnostic={source.diagnostic}
-                            version={source.version}
-                          />
+                          {source.unsupportedReason ? (
+                            <div className='space-y-1 text-sm'>
+                              <p className='font-medium text-amber-800 dark:text-amber-300'>
+                                接口不兼容
+                              </p>
+                              <p className='text-gray-600 dark:text-gray-400'>
+                                暂不参与搜索
+                              </p>
+                              <p className='break-words text-xs text-gray-500 dark:text-gray-400'>
+                                {source.unsupportedReason}
+                              </p>
+                            </div>
+                          ) : (
+                            <DiagnosticSummary
+                              diagnostic={source.diagnostic}
+                              version={source.version}
+                            />
+                          )}
                           <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
                             播放未验证
                           </p>
@@ -902,8 +935,15 @@ export function VideoSourceConfig(
                               <button
                                 type='button'
                                 className={buttonClass}
-                                disabled={blocked}
+                                disabled={
+                                  blocked || Boolean(source.unsupportedReason)
+                                }
                                 aria-label={`检查${source.name}接口`}
+                                title={
+                                  source.unsupportedReason
+                                    ? '接口不兼容，请修改地址后再检查'
+                                    : undefined
+                                }
                                 onClick={() =>
                                   perform({
                                     action: 'check',

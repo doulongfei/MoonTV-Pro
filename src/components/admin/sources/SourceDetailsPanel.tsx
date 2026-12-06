@@ -239,7 +239,11 @@ export function SourceDetailsPanel({
             <button
               type='button'
               className={primaryClass}
-              disabled={busy || source.state === 'archived'}
+              disabled={
+                busy ||
+                source.state === 'archived' ||
+                Boolean(source.unsupportedReason)
+              }
               onClick={() =>
                 void run({ action: 'check', keys: [source.key] }).catch(
                   () => undefined
@@ -462,7 +466,9 @@ export function SourceDetailsPanel({
               使用状态：{sourceStateLabel[source.state]}
             </h3>
             <p className='text-sm leading-6 text-gray-600 dark:text-gray-400'>
-              {source.state === 'active'
+              {source.unsupportedReason
+                ? '暂不参与搜索。原有管理状态保留，可修改地址、暂停推荐或归档。'
+                : source.state === 'active'
                 ? '参与新搜索与选源。'
                 : source.state === 'paused'
                 ? '暂停参与新搜索与自动选源，已打开的影片可继续尝试播放与切集。'
@@ -510,12 +516,26 @@ export function SourceDetailsPanel({
               )}
             </div>
           </section>
-          <SourceDiagnosticDetails
-            key={`${source.key}-${source.version}`}
-            name={source.name}
-            diagnostic={source.diagnostic}
-            version={source.version}
-          />
+          {source.unsupportedReason ? (
+            <section className='space-y-2 rounded-lg bg-amber-50 p-4 text-sm dark:bg-amber-950/40'>
+              <h3 className='font-semibold text-amber-800 dark:text-amber-300'>
+                接口不兼容
+              </h3>
+              <p className='break-words text-gray-700 dark:text-gray-300'>
+                {source.unsupportedReason}
+              </p>
+              <p className='text-gray-600 dark:text-gray-400'>
+                接口检查已跳过，不消耗检查配额。修改为兼容地址后可重新检查。
+              </p>
+            </section>
+          ) : (
+            <SourceDiagnosticDetails
+              key={`${source.key}-${source.version}`}
+              name={source.name}
+              diagnostic={source.diagnostic}
+              version={source.version}
+            />
+          )}
           <details className='border-t border-gray-200 pt-3 text-sm dark:border-gray-700'>
             <summary className='cursor-pointer rounded py-2 font-medium focus-visible:ring-2 focus-visible:ring-green-500'>
               接口配置
