@@ -2225,8 +2225,8 @@ export default function PlaybackPageClient() {
 
   return (
     <PageLayout activePath='/play'>
-      <div className='mx-auto flex w-full max-w-[1800px] flex-col gap-4 px-3 py-4 sm:px-5 lg:gap-5 lg:px-8 2xl:px-12'>
-        <header className='flex items-center justify-between gap-3 rounded-2xl border border-gray-200/70 bg-white/75 px-4 py-3 shadow-sm backdrop-blur dark:border-white/10 dark:bg-white/[0.035]'>
+      <div className='mx-auto flex w-full max-w-[1800px] flex-col gap-3 px-3 py-2.5 sm:gap-4 sm:px-5 sm:py-4 lg:gap-5 lg:px-8 2xl:px-12'>
+        <header className='flex items-center justify-between gap-3 rounded-xl border border-gray-200/70 bg-white/75 px-3 py-2 shadow-sm backdrop-blur sm:rounded-2xl sm:px-4 sm:py-3 dark:border-white/10 dark:bg-white/[0.035]'>
           <div className='min-w-0'>
             <h1 className='truncate text-lg font-semibold tracking-tight text-gray-950 dark:text-gray-100 sm:text-xl'>
               {title || '准备播放'}
@@ -2643,6 +2643,7 @@ export default function PlaybackPageClient() {
       {historyState.status === 'conflict' && historyConflict && (
         <SourceDialog
           title='恢复观看进度'
+          dismissible={false}
           onClose={() => setNotice('请选择服务器记录或本机记录后继续播放。', 'info')}
         >
           <div className='min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain pb-2'>
