@@ -71,9 +71,9 @@ export default function SourceDialog({
         role='dialog'
         aria-modal='true'
         aria-labelledby={titleId}
-        className='flex h-[min(84vh,720px)] w-full max-w-xl flex-col rounded-t-3xl bg-white px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-4 text-gray-900 shadow-2xl dark:bg-gray-900 dark:text-gray-100 sm:h-[min(680px,90vh)] sm:rounded-2xl sm:p-5'
+        className='flex h-[min(90dvh,760px)] min-h-0 w-full max-w-xl flex-col rounded-t-3xl bg-white px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-4 text-gray-900 shadow-2xl dark:bg-gray-900 dark:text-gray-100 sm:h-[min(680px,90vh)] sm:rounded-2xl sm:p-5'
       >
-        <div className='mb-3 flex items-center justify-between'>
+        <div className='mb-3 flex shrink-0 items-center justify-between'>
           <h2 id={titleId} className='text-lg font-semibold'>
             {title}
           </h2>
