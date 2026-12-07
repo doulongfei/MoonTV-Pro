@@ -2225,37 +2225,36 @@ export default function PlaybackPageClient() {
 
   return (
     <PageLayout activePath='/play'>
-      <div className='flex flex-col gap-4 px-5 py-4 lg:px-12 2xl:px-20'>
-        <div className='flex items-center justify-between gap-3'>
-          <h1 className='text-xl font-semibold text-gray-900 dark:text-gray-100'>
-            {title || '准备播放'}
-            {!!detail && detail.episodes.length > 1 && (
-              <span className='text-gray-500'>
-                {' '}
-                · {detail.episode_titles?.[episode] || `第 ${episode + 1} 集`}
-              </span>
-            )}
-          </h1>
+      <div className='mx-auto flex w-full max-w-[1800px] flex-col gap-4 px-3 py-4 sm:px-5 lg:gap-5 lg:px-8 2xl:px-12'>
+        <header className='flex items-center justify-between gap-3 rounded-2xl border border-gray-200/70 bg-white/75 px-4 py-3 shadow-sm backdrop-blur dark:border-white/10 dark:bg-white/[0.035]'>
+          <div className='min-w-0'>
+            <h1 className='truncate text-lg font-semibold tracking-tight text-gray-950 dark:text-gray-100 sm:text-xl'>
+              {title || '准备播放'}
+              {!!detail && detail.episodes.length > 1 && (
+                <span className='font-medium text-gray-500 dark:text-gray-400'>
+                  {' '}
+                  · {detail.episode_titles?.[episode] || `第 ${episode + 1} 集`}
+                </span>
+              )}
+            </h1>
+            <p className='mt-1 truncate text-xs text-gray-500 dark:text-gray-400'>
+              {detail
+                ? [detail.year, detail.type_name, detail.source_name].filter(Boolean).join(' · ')
+                : '正在准备播放内容'}
+            </p>
+          </div>
           <button
             type='button'
             aria-expanded={!collapsed}
             aria-controls='episode-panel'
             onClick={() => setCollapsed(!collapsed)}
-            className='hidden rounded-lg border border-gray-300 px-3 py-1.5 text-sm focus-visible:ring-2 focus-visible:ring-green-500 dark:border-gray-700 lg:block'
+            className='hidden shrink-0 rounded-xl border border-gray-200 px-3 py-2 text-sm font-medium transition-colors hover:border-green-500 hover:text-green-600 focus-visible:ring-2 focus-visible:ring-green-500 dark:border-white/15 dark:hover:text-green-400 lg:block'
           >
-            {collapsed ? '显示选集' : '隐藏选集'}
+            {collapsed ? '显示播放列表' : '隐藏播放列表'}
           </button>
-        </div>
-        <div
-          className={`grid gap-4 lg:h-[500px] xl:h-[650px] 2xl:h-[750px] ${
-            collapsed ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-4'
-          }`}
-        >
-          <div
-            className={`relative h-[max(220px,56.25vw)] max-h-[70vh] overflow-hidden rounded-xl bg-black sm:h-[360px] lg:h-full lg:max-h-none ${
-              collapsed ? 'col-span-1' : 'md:col-span-3'
-            }`}
-          >
+        </header>
+        <div className='grid min-h-0 grid-cols-1 gap-4 lg:h-[min(72vh,820px)] lg:min-h-[520px] lg:grid-cols-[minmax(0,1fr)_minmax(310px,360px)] lg:gap-5'>
+          <div className='relative aspect-video w-full overflow-hidden rounded-2xl bg-black shadow-2xl ring-1 ring-black/10 lg:aspect-auto lg:h-full lg:max-h-none'>
             <div
               ref={containerRef}
               className='h-full w-full'
@@ -2446,14 +2445,31 @@ export default function PlaybackPageClient() {
           </div>
           <div
             id='episode-panel'
-            className={`h-[320px] lg:h-full ${
-              collapsed ? 'lg:hidden' : 'md:col-span-1'
-            } min-h-0 overflow-hidden`}
+            className={`h-[360px] min-h-0 overflow-hidden sm:h-[420px] lg:h-full ${
+              collapsed ? 'lg:hidden' : ''
+            }`}
           >
             {sourcesPanel()}
           </div>
         </div>
-        <div className='flex flex-wrap items-center gap-4 text-sm text-gray-600 dark:text-gray-300'>
+        <div className='flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200/70 bg-white/70 px-4 py-2.5 shadow-sm dark:border-white/10 dark:bg-white/[0.025]'>
+          <div className='flex min-w-0 items-center gap-2 text-sm text-gray-600 dark:text-gray-300'>
+            <span className='font-medium text-gray-900 dark:text-gray-100'>画质</span>
+            <span className='truncate'>{playback.levels.find((level) => level.index === playback.metrics.currentLevel)?.label || playback.levels[0]?.label || '自动'}</span>
+            <span className='hidden text-gray-300 dark:text-gray-700 sm:inline'>·</span>
+            <span className='hidden sm:inline'>{preferences.rate}× 倍速</span>
+          </div>
+          <div className='flex shrink-0 items-center gap-2'>
+            <button type='button' onClick={() => setOptionsDialogOpen(true)} className='rounded-lg border border-gray-200 px-3 py-2 text-sm font-medium transition-colors hover:border-green-500 hover:text-green-600 focus-visible:ring-2 focus-visible:ring-green-500 dark:border-white/15 dark:hover:text-green-400'>播放设置</button>
+            <button type='button' onClick={() => setPreferences({ diagnostics: !preferences.diagnostics })} aria-expanded={preferences.diagnostics} className={`rounded-lg px-3 py-2 text-sm transition-colors focus-visible:ring-2 focus-visible:ring-green-500 ${preferences.diagnostics ? 'bg-green-500/10 text-green-700 dark:text-green-400' : 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-100'}`}>诊断</button>
+          </div>
+        </div>
+        <details className='group rounded-xl border border-gray-200/80 bg-white/60 px-4 py-2 text-sm dark:border-white/10 dark:bg-white/[0.025]'>
+          <summary className='flex cursor-pointer list-none items-center justify-between gap-3 py-1 font-medium text-gray-600 marker:hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-500 dark:text-gray-300'>
+            更多播放选项
+            <span className='text-xs text-gray-400 transition-transform group-open:rotate-180'>⌄</span>
+          </summary>
+          <div className='flex flex-wrap items-center gap-4 text-sm text-gray-600 dark:text-gray-300'>
           <label className='flex items-center gap-2'>
             播放偏好
             <select
@@ -2535,23 +2551,6 @@ export default function PlaybackPageClient() {
               ))}
             </select>
           </label>
-          <button
-            type='button'
-            onClick={() => setOptionsDialogOpen(true)}
-            className='rounded-lg border border-gray-300 px-3 py-1.5 focus-visible:ring-2 focus-visible:ring-green-500 dark:border-gray-700'
-          >
-            播放设置
-          </button>
-          <button
-            type='button'
-            onClick={() =>
-              setPreferences({ diagnostics: !preferences.diagnostics })
-            }
-            aria-expanded={preferences.diagnostics}
-            className='rounded-lg px-3 py-1.5 underline focus-visible:ring-2 focus-visible:ring-green-500'
-          >
-            播放诊断
-          </button>
           {playback.selectedQuality !== -1 &&
             ['buffering', 'recovering'].includes(playback.status) && (
               <button
@@ -2562,7 +2561,8 @@ export default function PlaybackPageClient() {
                 切回自动画质以减少缓冲
               </button>
             )}
-        </div>
+          </div>
+        </details>
         {initialError && !target && (
           <button
             type='button'
@@ -2611,9 +2611,14 @@ export default function PlaybackPageClient() {
                 <span>{detail.type_name}</span>
                 <span>{detail.class}</span>
               </div>
-              <p className='whitespace-pre-line leading-relaxed text-gray-700 dark:text-gray-300'>
-                {detail.desc}
-              </p>
+              <details className='group mt-3'>
+                <summary className='cursor-pointer list-none text-sm font-medium text-gray-600 marker:hidden hover:text-green-600 dark:text-gray-300 dark:hover:text-green-400'>
+                  剧情简介 <span className='ml-1 text-xs text-gray-400 group-open:hidden'>展开</span><span className='ml-1 hidden text-xs text-gray-400 group-open:inline'>收起</span>
+                </summary>
+                <p className='mt-2 whitespace-pre-line text-sm leading-7 text-gray-600 dark:text-gray-300'>
+                  {detail.desc}
+                </p>
+              </details>
             </div>
           </div>
         )}
