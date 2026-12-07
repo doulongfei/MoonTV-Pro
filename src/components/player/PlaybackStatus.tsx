@@ -23,7 +23,6 @@ type Props = {
   onAutoQuality: () => void;
   onCancelPreparation?: () => void;
   onSources: () => void;
-  onPlay: () => void;
   onReturn?: () => void;
   diagnostics: boolean;
   playbackRate: number;
@@ -67,7 +66,6 @@ export default function PlaybackStatus({
   onAutoQuality,
   onCancelPreparation,
   onSources,
-  onPlay,
   onReturn,
   diagnostics,
   playbackRate,
