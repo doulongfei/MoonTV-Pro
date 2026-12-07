@@ -319,17 +319,6 @@ export default function PlaybackStatus({
           </div>
         </div>
       )}
-      {status === 'paused' && !failed && !resolving && !awaitingHistory && (
-        <div className='absolute inset-0 flex items-center justify-center'>
-          <button
-            type='button'
-            className={`${buttonClass} pointer-events-auto bg-green-600`}
-            onClick={onPlay}
-          >
-            {state.ready ? '继续播放' : '点击播放'}
-          </button>
-        </div>
-      )}
       {noticeMessage && !failed && !awaitingHistory && (
         <div className='pointer-events-auto absolute left-3 right-3 top-3 rounded-lg bg-black/80 p-3 text-sm md:right-auto md:max-w-lg'>
           <p role='status'>{noticeMessage}</p>
