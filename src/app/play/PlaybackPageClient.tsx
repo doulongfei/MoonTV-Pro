@@ -2097,7 +2097,7 @@ export default function PlaybackPageClient() {
       }
     />
   );
-  const status = sourceConsent ? (
+  const status = historyState.status === 'conflict' ? null : sourceConsent ? (
     <div className='pointer-events-auto absolute inset-0 z-40 flex items-center justify-center bg-black/75 p-5 text-white'>
       <section
         role='region'
@@ -2225,8 +2225,8 @@ export default function PlaybackPageClient() {
 
   return (
     <PageLayout activePath='/play'>
-      <div className='mx-auto flex w-full max-w-[1800px] flex-col gap-4 px-3 py-4 sm:px-5 lg:gap-5 lg:px-8 2xl:px-12'>
-        <header className='flex items-center justify-between gap-3 rounded-2xl border border-gray-200/70 bg-white/75 px-4 py-3 shadow-sm backdrop-blur dark:border-white/10 dark:bg-white/[0.035]'>
+      <div className='mx-auto flex w-full max-w-[1800px] flex-col gap-3 px-3 py-2.5 sm:gap-4 sm:px-5 sm:py-4 lg:gap-5 lg:px-8 2xl:px-12'>
+        <header className='flex items-center justify-between gap-3 rounded-xl border border-gray-200/70 bg-white/75 px-3 py-2 shadow-sm backdrop-blur sm:rounded-2xl sm:px-4 sm:py-3 dark:border-white/10 dark:bg-white/[0.035]'>
           <div className='min-w-0'>
             <h1 className='truncate text-lg font-semibold tracking-tight text-gray-950 dark:text-gray-100 sm:text-xl'>
               {title || '准备播放'}
@@ -2445,12 +2445,29 @@ export default function PlaybackPageClient() {
           </div>
           <div
             id='episode-panel'
-            className={`h-[360px] min-h-0 overflow-hidden sm:h-[420px] lg:h-full ${
+            className={`hidden min-h-0 overflow-hidden lg:block lg:h-full ${
               collapsed ? 'lg:hidden' : ''
             }`}
           >
             {sourcesPanel()}
           </div>
+        </div>
+        <div className='grid grid-cols-3 gap-2 lg:hidden'>
+          <button type='button' onClick={() => openPanel('episodes')} className='flex min-h-14 flex-col items-center justify-center gap-1 rounded-xl border border-gray-200/80 bg-white/75 px-2 py-2 text-sm font-medium text-gray-800 shadow-sm hover:border-green-500 hover:text-green-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-500 dark:border-white/10 dark:bg-white/[0.035] dark:text-gray-100'>
+            <span aria-hidden='true' className='text-lg'>☷</span>
+            <span>选集</span>
+            <span className='text-[11px] font-normal text-gray-500 dark:text-gray-400'>{detail?.episodes.length ? `${episode + 1} / ${detail.episodes.length} 集` : '集数'}</span>
+          </button>
+          <button type='button' onClick={openSources} className='flex min-h-14 flex-col items-center justify-center gap-1 rounded-xl border border-gray-200/80 bg-white/75 px-2 py-2 text-sm font-medium text-gray-800 shadow-sm hover:border-green-500 hover:text-green-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-500 dark:border-white/10 dark:bg-white/[0.035] dark:text-gray-100'>
+            <span aria-hidden='true' className='text-lg'>⇄</span>
+            <span>换源</span>
+            <span className='text-[11px] font-normal text-gray-500 dark:text-gray-400'>{sources.length} 条线路</span>
+          </button>
+          <button type='button' onClick={() => setOptionsDialogOpen(true)} className='flex min-h-14 flex-col items-center justify-center gap-1 rounded-xl border border-gray-200/80 bg-white/75 px-2 py-2 text-sm font-medium text-gray-800 shadow-sm hover:border-green-500 hover:text-green-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-500 dark:border-white/10 dark:bg-white/[0.035] dark:text-gray-100'>
+            <span aria-hidden='true' className='text-lg'>⚙</span>
+            <span>设置</span>
+            <span className='text-[11px] font-normal text-gray-500 dark:text-gray-400'>{preferences.rate}× · {playback.levels.find((level) => level.index === playback.metrics.currentLevel)?.label || '自动'}</span>
+          </button>
         </div>
         <div className='flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200/70 bg-white/70 px-4 py-2.5 shadow-sm dark:border-white/10 dark:bg-white/[0.025]'>
           <div className='flex min-w-0 items-center gap-2 text-sm text-gray-600 dark:text-gray-300'>
@@ -2623,6 +2640,40 @@ export default function PlaybackPageClient() {
           </div>
         )}
       </div>
+      {historyState.status === 'conflict' && historyConflict && (
+        <SourceDialog
+          title='恢复观看进度'
+          dismissible={false}
+          onClose={() => setNotice('请选择服务器记录或本机记录后继续播放。', 'info')}
+        >
+          <div className='min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain pb-2'>
+            <p className='text-sm leading-6 text-gray-600 dark:text-gray-300'>服务器与本机保存的位置不同。请选择希望继续的位置；选择前不会覆盖任何一方的记录。</p>
+            <section className='rounded-xl border border-gray-200 bg-gray-50 p-4 dark:border-white/10 dark:bg-white/[0.045]'>
+              <h3 className='text-sm font-semibold'>服务器记录</h3>
+              <p className='mt-2 text-base font-semibold'>{historyConflict.server.summary}</p>
+              {historyConflict.server.warning && <p className='mt-2 text-xs leading-5 text-amber-700 dark:text-amber-300'>{historyConflict.server.warning}</p>}
+              {conflictChoicesRef.current.server && (
+                <button type='button' className='mt-3 min-h-11 w-full rounded-lg bg-green-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-green-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-500' onClick={() => {
+                  const candidate = conflictChoicesRef.current.server;
+                  if (candidate) activate({ ...candidate, requestedAt: performance.now() });
+                }}>按服务器记录继续</button>
+              )}
+            </section>
+            <section className='rounded-xl border border-gray-200 bg-gray-50 p-4 dark:border-white/10 dark:bg-white/[0.045]'>
+              <h3 className='text-sm font-semibold'>本机未同步记录</h3>
+              <p className='mt-2 text-base font-semibold'>{historyConflict.local.summary}</p>
+              {historyConflict.local.warning && <p className='mt-2 text-xs leading-5 text-amber-700 dark:text-amber-300'>{historyConflict.local.warning}</p>}
+              {conflictChoicesRef.current.local && (
+                <button type='button' className='mt-3 min-h-11 w-full rounded-lg border border-gray-300 bg-white px-4 py-2.5 text-sm font-semibold text-gray-800 hover:border-green-500 dark:border-white/15 dark:bg-white/5 dark:text-gray-100' onClick={() => {
+                  const candidate = conflictChoicesRef.current.local;
+                  if (candidate) activate({ ...candidate, requestedAt: performance.now() });
+                }}>按本机位置继续</button>
+              )}
+            </section>
+            <button type='button' className='min-h-11 w-full rounded-lg border border-gray-300 px-4 py-2.5 text-sm text-gray-700 hover:border-green-500 dark:border-white/15 dark:text-gray-200' onClick={() => setRevision((value) => value + 1)}>重新读取观看记录</button>
+          </div>
+        </SourceDialog>
+      )}
       {sourceDialogOpen && (
         <SourceDialog
           title={selectorTab === 'episodes' ? '选择集数' : '选择其他线路'}
