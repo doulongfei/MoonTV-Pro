@@ -2278,27 +2278,30 @@ export default function PlaybackPageClient() {
                 )
                   return;
                 const point = event.touches[0];
-                const rect = event.currentTarget.getBoundingClientRect();
-                if (point.clientX - rect.left < rect.width * 0.7) return;
+                // Long-press fast-forward is available across the whole video
+                // surface, not just the rightmost 30% of the frame.
                 stopLongPress();
                 const touch = {
                   x: point.clientX,
                   y: point.clientY,
                   generation: targetRef.current?.generation || 0,
                 } as NonNullable<typeof touchRef.current>;
+                touchRef.current = touch;
                 touch.timer = setTimeout(() => {
+                  const currentTouch = touchRef.current;
+                  const player = artRef.current;
                   if (
-                    artRef.current &&
-                    !artRef.current.isLock &&
-                    artRef.current.playing &&
+                    currentTouch === touch &&
+                    player &&
+                    !player.isLock &&
+                    player.playing &&
                     targetRef.current?.generation === touch.generation
                   ) {
-                    touch.rate = artRef.current.playbackRate;
-                    artRef.current.playbackRate = speedRef.current;
+                    touch.rate = player.playbackRate;
+                    player.playbackRate = speedRef.current;
                     setLongPressing(true);
                   }
                 }, 500);
-                touchRef.current = touch;
               }}
               onTouchMove={(event) => {
                 const touch = touchRef.current;
@@ -2313,6 +2316,16 @@ export default function PlaybackPageClient() {
               }}
               onTouchEnd={stopLongPress}
               onTouchCancel={stopLongPress}
+              onContextMenu={(event) => {
+                // Android Chrome otherwise opens its native media context menu
+                // on a long press before the user can use the fast-forward gesture.
+                event.preventDefault();
+              }}
+              style={{
+                WebkitTouchCallout: 'none',
+                WebkitUserSelect: 'none',
+                userSelect: 'none',
+              }}
             />
             {overlayRoot
               ? createPortal(
