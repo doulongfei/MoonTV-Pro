@@ -2639,7 +2639,7 @@ export default function PlaybackPageClient() {
               {notice.message}
             </p>
           )}
-          <div className='min-h-0 flex-1'>{sourcesPanel(true)}</div>
+          <div className='flex min-h-0 flex-1 flex-col'>{sourcesPanel(true)}</div>
         </SourceDialog>
       )}
       {optionsDialogOpen && (
