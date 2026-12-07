@@ -61,7 +61,7 @@ export default function SourceDialog({
   }, []);
   return createPortal(
     <div
-      className='fixed inset-0 z-[10000] flex items-center justify-center bg-black/70 p-4'
+      className='fixed inset-0 z-[10000] flex items-end justify-center bg-black/70 p-0 backdrop-blur-[2px] sm:items-center sm:p-4'
       onClick={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -71,7 +71,7 @@ export default function SourceDialog({
         role='dialog'
         aria-modal='true'
         aria-labelledby={titleId}
-        className='flex h-[min(680px,90vh)] w-full max-w-xl flex-col rounded-2xl bg-white p-5 text-gray-900 shadow-xl dark:bg-gray-900 dark:text-gray-100'
+        className='flex h-[min(84vh,720px)] w-full max-w-xl flex-col rounded-t-3xl bg-white px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-4 text-gray-900 shadow-2xl dark:bg-gray-900 dark:text-gray-100 sm:h-[min(680px,90vh)] sm:rounded-2xl sm:p-5'
       >
         <div className='mb-3 flex items-center justify-between'>
           <h2 id={titleId} className='text-lg font-semibold'>
