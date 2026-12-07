@@ -25,7 +25,7 @@ export default function SourceDialog({
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        closeRef.current();
+        if (dismissible) closeRef.current();
       }
       if (event.key !== 'Tab') return;
       const elements = Array.from(
@@ -60,7 +60,7 @@ export default function SourceDialog({
       document.removeEventListener('keydown', handleKey, true);
       previous?.focus();
     };
-  }, []);
+  }, [dismissible]);
   return createPortal(
     <div
       className='fixed inset-0 z-[10000] flex items-end justify-center bg-black/70 p-0 backdrop-blur-[2px] sm:items-center sm:p-4'
