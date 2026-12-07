@@ -98,22 +98,21 @@ describe('playback status controls', () => {
     act(() => jest.advanceTimersByTime(1500));
     expect(currentDismiss).toHaveBeenCalledTimes(1);
   });
-  it.each([
-    { ready: false, label: '点击播放' },
-    { ready: true, label: '继续播放' },
-  ])(
-    'keeps an explicit play control when paused with ready=$ready',
-    ({ ready, label }) => {
+  it.each([false, true])(
+    'does not render a second centered play button while paused (ready=%s)',
+    (ready) => {
       const input = props(session('paused', ready));
       render(<PlaybackStatus {...input} />);
 
-      fireEvent.click(screen.getByRole('button', { name: label }));
-
-      expect(input.onPlay).toHaveBeenCalledTimes(1);
+      // ArtPlayer owns the native centered play control. PlaybackStatus must
+      // not render a duplicate overlay button on top of it.
+      expect(
+        screen.queryByRole('button', { name: /继续播放|点击播放/ })
+      ).not.toBeInTheDocument();
+      expect(input.onPlay).not.toHaveBeenCalled();
       expect(input.playback.attach).not.toHaveBeenCalled();
       expect(input.playback.destroy).not.toHaveBeenCalled();
       expect(input.playback.retry).not.toHaveBeenCalled();
-      expect(screen.queryByText('正在准备播放…')).not.toBeInTheDocument();
     }
   );
 

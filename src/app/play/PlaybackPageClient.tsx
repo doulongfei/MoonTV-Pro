@@ -2199,9 +2199,6 @@ export default function PlaybackPageClient() {
       }
       onCancelPreparation={preparingTarget ? cancelPreparation : undefined}
       onSources={openSources}
-      onPlay={() => {
-        void artRef.current?.play().catch(() => undefined);
-      }}
       onReturn={canReturn ? returnToPrevious : undefined}
       diagnostics={preferences.diagnostics}
       playbackRate={artRef.current?.video.playbackRate || 1}

@@ -23,7 +23,6 @@ type Props = {
   onAutoQuality: () => void;
   onCancelPreparation?: () => void;
   onSources: () => void;
-  onPlay: () => void;
   onReturn?: () => void;
   diagnostics: boolean;
   playbackRate: number;
@@ -67,7 +66,6 @@ export default function PlaybackStatus({
   onAutoQuality,
   onCancelPreparation,
   onSources,
-  onPlay,
   onReturn,
   diagnostics,
   playbackRate,
@@ -317,17 +315,6 @@ export default function PlaybackStatus({
               </div>
             )}
           </div>
-        </div>
-      )}
-      {status === 'paused' && !failed && !resolving && !awaitingHistory && (
-        <div className='absolute inset-0 flex items-center justify-center'>
-          <button
-            type='button'
-            className={`${buttonClass} pointer-events-auto bg-green-600`}
-            onClick={onPlay}
-          >
-            {state.ready ? '继续播放' : '点击播放'}
-          </button>
         </div>
       )}
       {noticeMessage && !failed && !awaitingHistory && (
