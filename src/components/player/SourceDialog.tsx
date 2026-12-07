@@ -7,10 +7,12 @@ export default function SourceDialog({
   children,
   onClose,
   title = '选择其他线路',
+  dismissible = true,
 }: {
   children: React.ReactNode;
   onClose: () => void;
   title?: string;
+  dismissible?: boolean;
 }) {
   const titleId = useId();
   const ref = useRef<HTMLDivElement>(null);
@@ -63,7 +65,7 @@ export default function SourceDialog({
     <div
       className='fixed inset-0 z-[10000] flex items-end justify-center bg-black/70 p-0 backdrop-blur-[2px] sm:items-center sm:p-4'
       onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (dismissible && event.target === event.currentTarget) onClose();
       }}
     >
       <div
@@ -71,19 +73,21 @@ export default function SourceDialog({
         role='dialog'
         aria-modal='true'
         aria-labelledby={titleId}
-        className='flex h-[min(90dvh,760px)] min-h-0 w-full max-w-xl flex-col rounded-t-3xl bg-white px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-4 text-gray-900 shadow-2xl dark:bg-gray-900 dark:text-gray-100 sm:h-[min(680px,90vh)] sm:rounded-2xl sm:p-5'
+        className='flex h-[min(94dvh,900px)] min-h-0 w-full max-w-xl flex-col rounded-t-3xl bg-white px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 text-gray-900 shadow-2xl dark:bg-gray-900 dark:text-gray-100 sm:h-[min(680px,90vh)] sm:rounded-2xl sm:p-5'
       >
         <div className='mb-3 flex shrink-0 items-center justify-between'>
           <h2 id={titleId} className='text-lg font-semibold'>
             {title}
           </h2>
-          <button
-            type='button'
-            onClick={onClose}
-            className='rounded-lg px-3 py-2 focus-visible:ring-2 focus-visible:ring-green-500'
-          >
-            关闭
-          </button>
+          {dismissible && (
+            <button
+              type='button'
+              onClick={onClose}
+              className='min-h-10 rounded-lg px-3 py-2 focus-visible:ring-2 focus-visible:ring-green-500'
+            >
+              关闭
+            </button>
+          )}
         </div>
         {children}
       </div>
