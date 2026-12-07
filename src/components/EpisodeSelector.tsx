@@ -381,7 +381,7 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
   }, [candidates]);
 
   return (
-    <div className='md:ml-2 px-4 py-0 h-full rounded-xl bg-black/10 dark:bg-white/5 flex flex-col border border-white/0 dark:border-white/30 overflow-hidden'>
+    <div className='flex h-full min-h-0 flex-col overflow-hidden rounded-2xl border border-gray-200/80 bg-white/75 px-3 py-2 shadow-sm backdrop-blur dark:border-white/10 dark:bg-white/[0.035] sm:px-4'>
       <div className='flex mb-1 -mx-6 flex-shrink-0' aria-label='剧集与线路'>
         {totalEpisodes > 1 && (
           <button
