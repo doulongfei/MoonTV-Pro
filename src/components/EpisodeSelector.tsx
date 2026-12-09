@@ -469,13 +469,13 @@ const EpisodeSelector: React.FC<EpisodeSelectorProps> = ({
                 key={episodeIndex}
                 onClick={() => onChange?.(episodeIndex)}
                 aria-label={getEpisodeLabel(episodeSource, episodeIndex)}
-                title={getEpisodeLabel(episodeSource, episodeIndex)}
-                aria-pressed={episodeIndex === value - 1}
-                disabled={
-                  Boolean(current) &&
-                  !getEpisodeUrl(episodeSource, episodeIndex + 1)
+                title={
+                  getEpisodeUrl(episodeSource, episodeIndex + 1)
+                    ? getEpisodeLabel(episodeSource, episodeIndex)
+                    : `${getEpisodeLabel(episodeSource, episodeIndex)}（将尝试重新获取播放地址）`
                 }
-                className={`min-h-[40px] break-words px-2 py-2 text-sm font-medium rounded-md transition-colors disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-green-500 ${
+                aria-pressed={episodeIndex === value - 1}
+                className={`min-h-[40px] break-words px-2 py-2 text-sm font-medium rounded-md transition-colors focus-visible:ring-2 focus-visible:ring-green-500 ${
                   episodeIndex === value - 1
                     ? 'bg-green-500 text-white shadow-lg shadow-green-500/25 dark:bg-green-600'
                     : 'bg-gray-200 text-gray-700 hover:bg-gray-300 dark:bg-white/10 dark:text-gray-300 dark:hover:bg-white/20'
