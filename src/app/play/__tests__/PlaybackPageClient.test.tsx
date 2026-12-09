@@ -1214,6 +1214,7 @@ describe('source lifecycle and alternate playback groups', () => {
     fireEvent.click(screen.getByRole('button', { name: '播放第 2 集' }));
     await waitFor(() => expect(attachments).toHaveLength(2));
     expect(attachments[1].url).toBe(source.episodes[1]);
+    expect(detailRequests).toHaveLength(1);
     expect(
       screen.queryByRole('button', { name: '继续此线路' })
     ).not.toBeInTheDocument();
@@ -1269,7 +1270,7 @@ describe('source lifecycle and alternate playback groups', () => {
     expect(attachments[0].options.startTime).toBe(125);
   });
 
-  it('keeps current media and progress when a later detail refresh is blocked by archival', async () => {
+  it('switches to another cached episode immediately even if the source is archived upstream', async () => {
     const original = film('a');
     details.set('a', original);
     enter(original, 1);
@@ -1286,11 +1287,11 @@ describe('source lifecycle and alternate playback groups', () => {
         } as Response)
     );
     fireEvent.click(screen.getByRole('button', { name: '播放第 2 集' }));
-    await screen.findAllByText(
-      '这条线路已归档。当前进度已保留，请选择其他线路。'
-    );
-    expect(attachments).toHaveLength(1);
-    expect(attachments[0].detach).not.toHaveBeenCalled();
+    await waitFor(() => expect(attachments).toHaveLength(2));
+    expect(attachments[1].url).toBe(original.episodes[1]);
+    expect(attachments[1].options.startTime).toBe(0);
+    expect(detailRequests).toHaveLength(1);
+    expect(attachments[0].detach).toHaveBeenCalled();
     expect(playback.destroy).toHaveBeenCalledTimes(destroyCount);
     expect(mockSave).toHaveBeenCalledWith(
       'a',
