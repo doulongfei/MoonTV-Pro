@@ -1210,26 +1210,29 @@ export default function PlaybackPageClient() {
         (index === current.episode && Boolean(targetRef.current))
       )
         return;
+      // The current detail already contains the selected episode URL. Do not
+      // block an in-page episode change on another upstream detail request:
+      // activate the cached URL immediately and let the media session report
+      // whether it is still fresh. If a signed URL has expired, the normal
+      // retry action refreshes detail before trying again.
       const saved = checkpoint();
+      if (saved) void persist(saved);
       previousRef.current = null;
       setCanReturn(false);
       setNotice('');
       setSourceDialogOpen(false);
-      void prepare(
-        {
-          ...(saved || current),
-          episode: index,
-          episodeTitle: current.detail.episode_titles?.[index],
-          time: 0,
-          paused: false,
-          completed: false,
-          reason: 'episode',
-        },
-        false,
-        false
-      );
+      activate({
+        ...(saved || current),
+        episode: index,
+        episodeTitle: current.detail.episode_titles?.[index],
+        time: 0,
+        paused: false,
+        completed: false,
+        reason: 'episode',
+        requestedAt: performance.now(),
+      });
     },
-    [prepare, checkpoint, setNotice]
+    [activate, checkpoint, persist, setNotice]
   );
   nextEpisodeRef.current = () => {
     const current = targetRef.current || pendingInitialRef.current;
