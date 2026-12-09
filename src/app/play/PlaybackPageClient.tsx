@@ -89,7 +89,8 @@ type Target = {
   volume: number;
   muted: boolean;
   duration?: number;
-  reason?: 'initial' | 'episode' | 'source-switch' | 'retry' | 'return';
+  reason?: 'initial' | 'episode' | 'episode-refresh' | 'source-switch' | 'retry' | 'return';
+  episodeUrlRefreshAttempted?: boolean;
   quality?: { height: number; bitrate: number };
   generation: number;
   searchQuery?: string;
@@ -424,6 +425,7 @@ export default function PlaybackPageClient() {
   const activate = useCallback(
     (next: Omit<Target, 'generation'>) => {
       abortPreparation();
+      setPreparingTarget(false);
       const identity = sourceKey(next.detail.source, next.detail.id);
       if (next.detail.source_state === 'archived') {
         const pending = { ...next, generation: 0 };
@@ -452,7 +454,6 @@ export default function PlaybackPageClient() {
       setSourceConsent(null);
       revisionLookupRef.current?.abort();
       revisionLookupRef.current = null;
-      setPreparingTarget(false);
       const updated = { ...next, generation: ++generationRef.current };
       setEndState(null);
       if (updated.reason !== 'source-switch' && updated.reason !== 'return')
@@ -1221,7 +1222,7 @@ export default function PlaybackPageClient() {
       setCanReturn(false);
       setNotice('');
       setSourceDialogOpen(false);
-      activate({
+      const candidate: Target = {
         ...(saved || current),
         episode: index,
         episodeTitle: current.detail.episode_titles?.[index],
@@ -1229,10 +1230,21 @@ export default function PlaybackPageClient() {
         paused: false,
         completed: false,
         reason: 'episode',
+        episodeUrlRefreshAttempted: false,
         requestedAt: performance.now(),
-      });
+      };
+      const cachedUrl = current.detail.episodes[index];
+      if (typeof cachedUrl !== 'string' || !cachedUrl.trim()) {
+        void prepare(
+          { ...candidate, reason: 'episode-refresh', episodeUrlRefreshAttempted: true },
+          false,
+          false
+        );
+        return;
+      }
+      activate(candidate);
     },
-    [activate, checkpoint, persist, setNotice]
+    [activate, checkpoint, persist, prepare, setNotice]
   );
   nextEpisodeRef.current = () => {
     const current = targetRef.current || pendingInitialRef.current;
@@ -1641,11 +1653,25 @@ export default function PlaybackPageClient() {
             saveProgress();
           },
           onFailure: () => {
-            if (
-              artRef.current &&
-              targetRef.current?.generation === selected.generation
-            )
+            if (targetRef.current?.generation !== selected.generation) return;
+            if (artRef.current)
               syncPlayerPresentation(artRef.current, 'failed');
+            // Episode URLs may be signed and can expire while the page is open.
+            // Refresh the detail once, then let the normal session failure UI
+            // handle a second failure instead of entering an automatic retry loop.
+            if (
+              selected.reason === 'episode' &&
+              !selected.episodeUrlRefreshAttempted
+            )
+              void prepare(
+                {
+                  ...selected,
+                  reason: 'episode-refresh',
+                  episodeUrlRefreshAttempted: true,
+                },
+                false,
+                false
+              );
           },
         }
       );
@@ -1662,7 +1688,7 @@ export default function PlaybackPageClient() {
       if (attachedGenerationRef.current === selected.generation)
         attachedGenerationRef.current = 0;
     };
-  }, [target, saveProgress, checkpoint, setNotice, setPreferences]);
+  }, [target, saveProgress, checkpoint, setNotice, setPreferences, prepare]);
 
   useEffect(() => {
     const art = artRef.current;
