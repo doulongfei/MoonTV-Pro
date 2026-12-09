@@ -1,7 +1,7 @@
 'use client';
 
 import type Artplayer from 'artplayer';
-import { Heart } from 'lucide-react';
+import { FastForward, Heart } from 'lucide-react';
 import Image from 'next/image';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -67,6 +67,7 @@ import {
 import { mergeSearchResults, streamSearch } from '@/lib/search-stream';
 import type { PlayRecord, SearchResult } from '@/lib/types';
 import { processImageUrl } from '@/lib/utils';
+import { useLongPressPlayback } from '@/hooks/useLongPressPlayback';
 import { usePlaybackSession } from '@/hooks/usePlaybackSession';
 import { usePlaybackTracks } from '@/hooks/usePlaybackTracks';
 
@@ -89,7 +90,13 @@ type Target = {
   volume: number;
   muted: boolean;
   duration?: number;
-  reason?: 'initial' | 'episode' | 'episode-refresh' | 'source-switch' | 'retry' | 'return';
+  reason?:
+    | 'initial'
+    | 'episode'
+    | 'episode-refresh'
+    | 'source-switch'
+    | 'retry'
+    | 'return';
   episodeUrlRefreshAttempted?: boolean;
   quality?: { height: number; bitrate: number };
   generation: number;
@@ -238,16 +245,15 @@ export default function PlaybackPageClient() {
   const [favorited, setFavorited] = useState(false);
   const [favoriteBusy, setFavoriteBusy] = useState(false);
   const [longPressSpeed, setLongPressSpeed] = useState(2);
-  const [longPressing, setLongPressing] = useState(false);
   const speedRef = useRef(2);
-  const touchRef = useRef<{
-    x: number;
-    y: number;
-    timer?: ReturnType<typeof setTimeout>;
-    rate?: number;
-    generation: number;
-  } | null>(null);
   const artRef = useRef<Artplayer | null>(null);
+  const {
+    activeRate: longPressRate,
+    stop: stopLongPress,
+    isActive: isLongPressActive,
+    getBaseRate,
+    bindings: longPressBindings,
+  } = useLongPressPlayback(artRef, generationRef, speedRef);
   const [mediaBinding, setMediaBinding] = useState<{
     video: HTMLVideoElement;
     generation: number;
@@ -388,7 +394,7 @@ export default function PlaybackPageClient() {
       ...current,
       time: lostMetadata ? fallback.time : art.currentTime || 0,
       paused: intent?.paused ?? art.video.paused,
-      rate: intent?.playbackRate ?? art.video.playbackRate,
+      rate: getBaseRate(intent?.playbackRate ?? art.video.playbackRate),
       volume: art.volume,
       muted: art.muted,
       duration: lostMetadata ? fallback.duration || 0 : art.duration,
@@ -406,7 +412,7 @@ export default function PlaybackPageClient() {
     )
       lastCheckpointRef.current = saved;
     return saved;
-  }, []);
+  }, [getBaseRate]);
 
   const saveProgress = useCallback(() => {
     const saved = checkpoint();
@@ -424,6 +430,7 @@ export default function PlaybackPageClient() {
 
   const activate = useCallback(
     (next: Omit<Target, 'generation'>) => {
+      stopLongPress();
       abortPreparation();
       setPreparingTarget(false);
       const identity = sourceKey(next.detail.source, next.detail.id);
@@ -511,7 +518,7 @@ export default function PlaybackPageClient() {
           });
       }
     },
-    [abortPreparation, saveProgress, setNotice]
+    [abortPreparation, saveProgress, setNotice, stopLongPress]
   );
 
   const prepare = useCallback(
@@ -520,6 +527,7 @@ export default function PlaybackPageClient() {
       preservePosition: boolean,
       rememberPrevious: boolean
     ) => {
+      stopLongPress();
       const requestedAt = performance.now();
       setSourceConsent(null);
       setEndState(null);
@@ -640,11 +648,12 @@ export default function PlaybackPageClient() {
         }
       }
     },
-    [activate, checkpoint, persist, abortPreparation, setNotice]
+    [activate, checkpoint, persist, abortPreparation, setNotice, stopLongPress]
   );
 
   useEffect(() => {
     const controller = new AbortController();
+    stopLongPress();
     const saved = checkpoint();
     if (saved) void persist(saved);
     if (targetRef.current) sessionRef.current.destroy();
@@ -1199,6 +1208,7 @@ export default function PlaybackPageClient() {
     checkpoint,
     persist,
     setNotice,
+    stopLongPress,
   ]);
 
   const changeEpisode = useCallback(
@@ -1216,6 +1226,7 @@ export default function PlaybackPageClient() {
       // activate the cached URL immediately and let the media session report
       // whether it is still fresh. If a signed URL has expired, the normal
       // retry action refreshes detail before trying again.
+      stopLongPress();
       const saved = checkpoint();
       if (saved) void persist(saved);
       previousRef.current = null;
@@ -1236,7 +1247,11 @@ export default function PlaybackPageClient() {
       const cachedUrl = current.detail.episodes[index];
       if (typeof cachedUrl !== 'string' || !cachedUrl.trim()) {
         void prepare(
-          { ...candidate, reason: 'episode-refresh', episodeUrlRefreshAttempted: true },
+          {
+            ...candidate,
+            reason: 'episode-refresh',
+            episodeUrlRefreshAttempted: true,
+          },
           false,
           false
         );
@@ -1244,7 +1259,7 @@ export default function PlaybackPageClient() {
       }
       activate(candidate);
     },
-    [activate, checkpoint, persist, prepare, setNotice]
+    [activate, checkpoint, persist, prepare, setNotice, stopLongPress]
   );
   nextEpisodeRef.current = () => {
     const current = targetRef.current || pendingInitialRef.current;
@@ -1467,7 +1482,12 @@ export default function PlaybackPageClient() {
           loop: false,
           flip: true,
           playbackRate: false,
-          settings: [playbackRateSetting(() => artRef.current)],
+          settings: [
+            playbackRateSetting(() => {
+              stopLongPress();
+              return artRef.current;
+            }),
+          ],
           fullscreen: true,
           fullscreenWeb: true,
           mutex: true,
@@ -1537,7 +1557,7 @@ export default function PlaybackPageClient() {
         });
         art.on('video:ratechange', () => {
           const current = artRef.current;
-          if (current && touchRef.current?.rate === undefined)
+          if (current && !isLongPressActive())
             setPreferences({ rate: current.playbackRate });
         });
         art.on('video:play', () => setEndState(null));
@@ -1681,6 +1701,7 @@ export default function PlaybackPageClient() {
     });
     return () => {
       active = false;
+      stopLongPress();
       detach?.();
       setMediaBinding((previous) =>
         previous?.generation === selected.generation ? null : previous
@@ -1688,7 +1709,16 @@ export default function PlaybackPageClient() {
       if (attachedGenerationRef.current === selected.generation)
         attachedGenerationRef.current = 0;
     };
-  }, [target, saveProgress, checkpoint, setNotice, setPreferences, prepare]);
+  }, [
+    target,
+    saveProgress,
+    checkpoint,
+    setNotice,
+    setPreferences,
+    prepare,
+    isLongPressActive,
+    stopLongPress,
+  ]);
 
   useEffect(() => {
     const art = artRef.current;
@@ -1797,17 +1827,20 @@ export default function PlaybackPageClient() {
   useEffect(() => {
     const onVisibility = () => {
       if (document.hidden) {
+        stopLongPress();
         saveProgress();
         flushPlayRecordWrites({ keepalive: true });
       }
     };
     const onPageHide = () => {
+      stopLongPress();
       saveProgress();
       flushPlayRecordWrites({ keepalive: true });
     };
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('pagehide', onPageHide);
     return () => {
+      stopLongPress();
       const latest = checkpoint();
       const saved =
         latest && Number.isFinite(latest.duration) && (latest.duration || 0) > 0
@@ -1825,7 +1858,7 @@ export default function PlaybackPageClient() {
       artRef.current?.destroy();
       artRef.current = null;
     };
-  }, [saveProgress, checkpoint, persist, abortPreparation]);
+  }, [saveProgress, checkpoint, persist, abortPreparation, stopLongPress]);
 
   useEffect(() => {
     let active = true;
@@ -1890,18 +1923,6 @@ export default function PlaybackPageClient() {
     }
   }, []);
 
-  const stopLongPress = useCallback(() => {
-    const touch = touchRef.current;
-    if (touch?.timer) clearTimeout(touch.timer);
-    if (
-      touch?.rate &&
-      targetRef.current?.generation === touch.generation &&
-      artRef.current
-    )
-      artRef.current.playbackRate = touch.rate;
-    touchRef.current = null;
-    setLongPressing(false);
-  }, []);
   useEffect(() => {
     stopLongPress();
     return stopLongPress;
@@ -2265,7 +2286,9 @@ export default function PlaybackPageClient() {
             </h1>
             <p className='mt-1 truncate text-xs text-gray-500 dark:text-gray-400'>
               {detail
-                ? [detail.year, detail.type_name, detail.source_name].filter(Boolean).join(' · ')
+                ? [detail.year, detail.type_name, detail.source_name]
+                    .filter(Boolean)
+                    .join(' · ')
                 : '正在准备播放内容'}
             </p>
           </div>
@@ -2284,64 +2307,16 @@ export default function PlaybackPageClient() {
             <div
               ref={containerRef}
               className='h-full w-full'
+              {...longPressBindings}
               onPointerDown={(event) => {
                 if (
+                  event.pointerType !== 'touch' &&
                   !(event.target as HTMLElement).closest(
                     'button,input,select,a,[role="button"],[role="slider"]'
                   )
                 )
                   artRef.current?.template.$player.focus();
               }}
-              onTouchStart={(event) => {
-                if (
-                  event.touches.length !== 1 ||
-                  !artRef.current ||
-                  artRef.current.isLock ||
-                  !artRef.current.playing ||
-                  (event.target as HTMLElement).closest(
-                    'button,.art-bottom,.art-setting'
-                  )
-                )
-                  return;
-                const point = event.touches[0];
-                // Long-press fast-forward is available across the whole video
-                // surface, not just the rightmost 30% of the frame.
-                stopLongPress();
-                const touch = {
-                  x: point.clientX,
-                  y: point.clientY,
-                  generation: targetRef.current?.generation || 0,
-                } as NonNullable<typeof touchRef.current>;
-                touchRef.current = touch;
-                touch.timer = setTimeout(() => {
-                  const currentTouch = touchRef.current;
-                  const player = artRef.current;
-                  if (
-                    currentTouch === touch &&
-                    player &&
-                    !player.isLock &&
-                    player.playing &&
-                    targetRef.current?.generation === touch.generation
-                  ) {
-                    touch.rate = player.playbackRate;
-                    player.playbackRate = speedRef.current;
-                    setLongPressing(true);
-                  }
-                }, 500);
-              }}
-              onTouchMove={(event) => {
-                const touch = touchRef.current;
-                const point = event.touches[0];
-                if (
-                  touch &&
-                  point &&
-                  (Math.abs(point.clientX - touch.x) > 10 ||
-                    Math.abs(point.clientY - touch.y) > 10)
-                )
-                  stopLongPress();
-              }}
-              onTouchEnd={stopLongPress}
-              onTouchCancel={stopLongPress}
               onContextMenu={(event) => {
                 // Android Chrome otherwise opens its native media context menu
                 // on a long press before the user can use the fast-forward gesture.
@@ -2472,9 +2447,22 @@ export default function PlaybackPageClient() {
                             )}
                         </div>
                       )}
-                    {longPressing && (
-                      <div className='absolute inset-0 flex items-center justify-center text-3xl font-semibold text-green-400'>
-                        {longPressSpeed}× 快进
+                    {longPressRate !== null && (
+                      <div
+                        role='status'
+                        aria-label='临时加速'
+                        aria-live='polite'
+                        aria-atomic='true'
+                        className='pointer-events-none absolute left-1/2 flex -translate-x-1/2 items-center gap-1.5 whitespace-nowrap rounded-full bg-black/70 px-3 py-1.5 text-xs font-medium text-white shadow-sm backdrop-blur-sm sm:text-sm'
+                        style={{
+                          top: 'calc(env(safe-area-inset-top, 0px) + 0.75rem)',
+                        }}
+                      >
+                        <FastForward
+                          aria-hidden='true'
+                          className='h-3.5 w-3.5'
+                        />
+                        <span>{longPressRate}× 加速中</span>
                       </div>
                     )}
                   </>,

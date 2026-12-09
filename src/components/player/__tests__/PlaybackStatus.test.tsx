@@ -46,7 +46,6 @@ function props(playback = session()): Props {
     retry: jest.fn(),
     onAutoQuality: jest.fn(),
     onSources: jest.fn(),
-    onPlay: jest.fn(),
     diagnostics: false,
     playbackRate: 1,
     onDiagnosticsChange: jest.fn(),
@@ -109,7 +108,6 @@ describe('playback status controls', () => {
       expect(
         screen.queryByRole('button', { name: /继续播放|点击播放/ })
       ).not.toBeInTheDocument();
-      expect(input.onPlay).not.toHaveBeenCalled();
       expect(input.playback.attach).not.toHaveBeenCalled();
       expect(input.playback.destroy).not.toHaveBeenCalled();
       expect(input.playback.retry).not.toHaveBeenCalled();

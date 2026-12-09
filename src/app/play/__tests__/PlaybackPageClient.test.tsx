@@ -6,6 +6,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react';
 import Artplayer from 'artplayer';
 
@@ -50,12 +51,11 @@ jest.mock('@/lib/db.client', () => ({
 }));
 jest.mock('@/lib/player/preferences', () => {
   const actual = jest.requireActual('@/lib/player/preferences');
-  const setPreferences = jest.fn();
   return {
     ...actual,
     usePlaybackPreferences: () => ({
       preferences: actual.DEFAULT_PLAYBACK_PREFERENCES,
-      setPreferences,
+      setPreferences: mockSetPreferences,
     }),
   };
 });
@@ -95,6 +95,7 @@ type DetailRequest = {
   signal?: AbortSignal | null;
 };
 
+const mockSetPreferences = jest.fn();
 const mockSessionHook = jest.mocked(usePlaybackSession);
 const mockSearch = jest.mocked(streamSearch);
 const mockRecords = jest.mocked(getAllPlayRecords);
@@ -252,6 +253,7 @@ beforeEach(() => {
         template: { $player: player },
         loading: { show: true },
         mask: { show: true },
+        notice: { show: false },
         controls: { show: true },
         setting: {
           find: jest.fn(),
@@ -262,6 +264,9 @@ beforeEach(() => {
         },
         volume: 0.7,
         muted: false,
+        get playing() {
+          return !video.paused && !video.ended;
+        },
         get duration() {
           return video.duration;
         },
@@ -855,10 +860,22 @@ describe('playback page session integration', () => {
       });
       enter(original);
       render(<PlaybackPageClient />);
-      await screen.findByText('服务器记录：第3集 · 3:20', { exact: false });
+      const dialog = await screen.findByRole('dialog', {
+        name: '恢复观看进度',
+      });
       expect(
-        screen.getByText('本机未同步记录：第2集 · 1:40', { exact: false })
+        within(dialog).getByRole('heading', { name: '服务器记录' })
       ).toBeInTheDocument();
+      expect(
+        within(dialog).getByText('第3集 · 3:20', { exact: false })
+      ).toBeInTheDocument();
+      expect(
+        within(dialog).getByRole('heading', { name: '本机未同步记录' })
+      ).toBeInTheDocument();
+      expect(
+        within(dialog).getByText('第2集 · 1:40', { exact: false })
+      ).toBeInTheDocument();
+      expect(screen.getAllByRole('button', { name: button })).toHaveLength(1);
       expect(attachments).toHaveLength(0);
       expect(mockSave).not.toHaveBeenCalled();
       expect(mockSuccess).not.toHaveBeenCalled();
@@ -1211,10 +1228,11 @@ describe('source lifecycle and alternate playback groups', () => {
     fireEvent.click(screen.getByRole('button', { name: '继续此线路' }));
     await waitFor(() => expect(attachments).toHaveLength(1));
     await ready(attachments[0], 50);
+    const requestsBeforeEpisodeChange = detailRequests.length;
     fireEvent.click(screen.getByRole('button', { name: '播放第 2 集' }));
     await waitFor(() => expect(attachments).toHaveLength(2));
     expect(attachments[1].url).toBe(source.episodes[1]);
-    expect(detailRequests).toHaveLength(1);
+    expect(detailRequests).toHaveLength(requestsBeforeEpisodeChange);
     expect(
       screen.queryByRole('button', { name: '继续此线路' })
     ).not.toBeInTheDocument();
@@ -1394,5 +1412,257 @@ describe('unavailable recorded playback groups', () => {
     await waitFor(() => expect(attachments).toHaveLength(1));
     expect(attachments[0].url).toBe('https://a.example/2.m3u8');
     expect(attachments[0].options.startTime).toBe(77);
+  });
+});
+
+describe('temporary long-press acceleration', () => {
+  async function playingPage(rate = 1.5) {
+    const source = film('a');
+    details.set('a', source);
+    enter(source, 1);
+    const view = render(<PlaybackPageClient />);
+    await waitFor(() => expect(attachments).toHaveLength(1));
+    await ready(attachments[0], 120);
+    view.rerender(<PlaybackPageClient />);
+    const art = mockArt.mock.results[0].value;
+    const video = attachments[0].video;
+    video.playbackRate = rate;
+    jest.mocked(playback.getPlaybackIntent).mockImplementation(() => ({
+      paused: intentPaused,
+      playbackRate: video.playbackRate,
+    }));
+    mockSetPreferences.mockClear();
+    return { source, view, art, video };
+  }
+
+  function startHold(video: HTMLVideoElement) {
+    fireEvent.touchStart(video, {
+      touches: [{ identifier: 7, clientX: 280, clientY: 100, target: video }],
+    });
+    act(() => jest.advanceTimersByTime(500));
+  }
+
+  function emitRateChange(art: ReturnType<typeof mockArt>) {
+    act(() => {
+      for (const [event, listener] of art.on.mock.calls) {
+        if (event === 'video:ratechange') listener();
+      }
+    });
+  }
+
+  it('shows one acceleration hint and restores the exact regular speed without saving the temporary rate', async () => {
+    const { art, video } = await playingPage();
+    art.controls.show = false;
+    jest.useFakeTimers();
+    try {
+      fireEvent.touchStart(video, {
+        touches: [{ identifier: 7, clientX: 280, clientY: 100, target: video }],
+      });
+      act(() => jest.advanceTimersByTime(499));
+      expect(video.playbackRate).toBe(1.5);
+      expect(
+        screen.queryByRole('status', { name: '临时加速' })
+      ).not.toBeInTheDocument();
+      act(() => jest.advanceTimersByTime(1));
+      expect(video.playbackRate).toBe(2);
+      expect(screen.getAllByRole('status', { name: '临时加速' })).toHaveLength(
+        1
+      );
+      expect(
+        screen.getByRole('status', { name: '临时加速' })
+      ).toHaveTextContent('2× 加速中');
+      expect(screen.queryByText('2× 快进')).not.toBeInTheDocument();
+      expect(art.controls.show).toBe(false);
+      emitRateChange(art);
+      expect(mockSetPreferences).not.toHaveBeenCalledWith({ rate: 2 });
+
+      fireEvent.touchEnd(video, { touches: [] });
+      expect(video.playbackRate).toBe(1.5);
+      expect(
+        screen.queryByRole('status', { name: '临时加速' })
+      ).not.toBeInTheDocument();
+      emitRateChange(art);
+      expect(mockSetPreferences).not.toHaveBeenCalledWith({ rate: 2 });
+      expect(art.controls.show).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('keeps a regular speed above the configured hold rate and shows the actual speed', async () => {
+    localStorage.setItem('longPressSeekSpeed', '2');
+    const { video } = await playingPage(3);
+    jest.useFakeTimers();
+    try {
+      startHold(video);
+      expect(video.playbackRate).toBe(3);
+      expect(
+        screen.getByRole('status', { name: '临时加速' })
+      ).toHaveTextContent('3× 加速中');
+      fireEvent.touchEnd(video, { touches: [] });
+      expect(video.playbackRate).toBe(3);
+      expect(
+        screen.queryByRole('status', { name: '临时加速' })
+      ).not.toBeInTheDocument();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each(['touchcancel', 'pointercancel', 'pagehide', 'visibilitychange'])(
+    'restores regular speed and clears feedback after %s interrupts an active hold',
+    async (event) => {
+      const { video } = await playingPage();
+      const visibility = Object.getOwnPropertyDescriptor(
+        document,
+        'visibilityState'
+      );
+      const hidden = Object.getOwnPropertyDescriptor(document, 'hidden');
+      jest.useFakeTimers();
+      try {
+        startHold(video);
+        expect(video.playbackRate).toBe(2);
+        if (event === 'touchcancel') fireEvent.touchCancel(video);
+        else if (event === 'pointercancel') fireEvent.pointerCancel(video);
+        else if (event === 'pagehide') fireEvent(window, new Event('pagehide'));
+        else {
+          Object.defineProperty(document, 'visibilityState', {
+            configurable: true,
+            value: 'hidden',
+          });
+          Object.defineProperty(document, 'hidden', {
+            configurable: true,
+            value: true,
+          });
+          fireEvent(document, new Event('visibilitychange'));
+        }
+        expect(video.playbackRate).toBe(1.5);
+        expect(
+          screen.queryByRole('status', { name: '临时加速' })
+        ).not.toBeInTheDocument();
+        act(() => jest.advanceTimersByTime(1000));
+        expect(video.playbackRate).toBe(1.5);
+      } finally {
+        if (visibility)
+          Object.defineProperty(document, 'visibilityState', visibility);
+        else Reflect.deleteProperty(document, 'visibilityState');
+        if (hidden) Object.defineProperty(document, 'hidden', hidden);
+        else Reflect.deleteProperty(document, 'hidden');
+        jest.useRealTimers();
+      }
+    }
+  );
+
+  it('cancels a pending hold when the page leaves before the activation delay', async () => {
+    const { video } = await playingPage();
+    jest.useFakeTimers();
+    try {
+      fireEvent.touchStart(video, {
+        touches: [{ identifier: 7, clientX: 280, clientY: 100, target: video }],
+      });
+      act(() => jest.advanceTimersByTime(200));
+      fireEvent(window, new Event('pagehide'));
+      act(() => jest.advanceTimersByTime(1000));
+      expect(video.playbackRate).toBe(1.5);
+      expect(
+        screen.queryByRole('status', { name: '临时加速' })
+      ).not.toBeInTheDocument();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('keeps the regular speed when selecting another episode during a hold and ignores its late release', async () => {
+    const { source, video } = await playingPage();
+    jest.useFakeTimers();
+    try {
+      startHold(video);
+      expect(video.playbackRate).toBe(2);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '播放第 2 集' }));
+      });
+      expect(attachments).toHaveLength(2);
+      expect(attachments[1].url).toBe(source.episodes[1]);
+      expect(attachments[1].options.playbackRate).toBe(1.5);
+      expect(
+        screen.queryByRole('status', { name: '临时加速' })
+      ).not.toBeInTheDocument();
+      // A delayed release belongs to the previous gesture, even when the next
+      // session reuses the same media element and chooses a different rate.
+      video.playbackRate = 1.25;
+      fireEvent.touchEnd(video, { touches: [] });
+      act(() => jest.advanceTimersByTime(1000));
+      expect(video.playbackRate).toBe(1.25);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('consumes the release click while keeping keyboard activation and a new short tap working', async () => {
+    const { art, video } = await playingPage();
+    const onVideoClick = jest.fn();
+    art.template.$player.addEventListener('click', onVideoClick);
+    jest.useFakeTimers();
+    try {
+      startHold(video);
+      fireEvent.touchEnd(video, { touches: [] });
+      // Keyboard activation is not a synthetic touch compatibility click.
+      fireEvent.click(video, { detail: 0 });
+      expect(onVideoClick).toHaveBeenCalledTimes(1);
+      fireEvent.click(video, { detail: 1 });
+      expect(onVideoClick).toHaveBeenCalledTimes(1);
+
+      startHold(video);
+      fireEvent.touchEnd(video, { touches: [] });
+      fireEvent.touchStart(video, {
+        touches: [{ identifier: 8, clientX: 280, clientY: 100, target: video }],
+      });
+      act(() => jest.advanceTimersByTime(100));
+      fireEvent.touchEnd(video, { touches: [] });
+      fireEvent.click(video, { detail: 1 });
+      expect(onVideoClick).toHaveBeenCalledTimes(2);
+      expect(video.playbackRate).toBe(1.5);
+    } finally {
+      art.template.$player.removeEventListener('click', onVideoClick);
+      jest.useRealTimers();
+    }
+  });
+
+  it('ends acceleration when a second finger is added and does not restart until a new gesture', async () => {
+    const { video } = await playingPage();
+    jest.useFakeTimers();
+    try {
+      startHold(video);
+      expect(video.playbackRate).toBe(2);
+      fireEvent.touchStart(video, {
+        touches: [
+          { identifier: 7, clientX: 280, clientY: 100, target: video },
+          { identifier: 8, clientX: 300, clientY: 120, target: video },
+        ],
+      });
+      expect(video.playbackRate).toBe(1.5);
+      expect(
+        screen.queryByRole('status', { name: '临时加速' })
+      ).not.toBeInTheDocument();
+      act(() => jest.advanceTimersByTime(1000));
+      expect(video.playbackRate).toBe(1.5);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('does not focus the player for touch input but still focuses it for a mouse', async () => {
+    const { art, video } = await playingPage();
+    const focus = jest.spyOn(art.template.$player, 'focus');
+    try {
+      for (const pointerType of ['touch', 'mouse']) {
+        const event = new Event('pointerdown', { bubbles: true });
+        Object.defineProperty(event, 'pointerType', { value: pointerType });
+        fireEvent(video, event);
+        expect(focus).toHaveBeenCalledTimes(pointerType === 'touch' ? 0 : 1);
+      }
+    } finally {
+      focus.mockRestore();
+    }
   });
 });
